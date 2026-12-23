@@ -8,31 +8,41 @@ interface Props {
 
 export function ImageOverlay({ url, onClose }: Props) {
   useEffect(() => {
+    if (!url) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
-    if (url) window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
+    window.addEventListener("keydown", handler);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener("keydown", handler);
+    };
   }, [url, onClose]);
 
   if (!url) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center cursor-pointer"
+      role="dialog"
+      aria-label="大图预览"
+      className="fixed inset-0 z-50 bg-black/85 backdrop-blur-xs flex items-center justify-center p-3 sm:p-6 cursor-pointer"
       onClick={onClose}
     >
       <button
+        type="button"
         onClick={onClose}
-        className="absolute top-4 right-4 p-2 rounded-full bg-white/10 hover:bg-white/20 text-white transition-colors"
+        aria-label="关闭大图"
+        className="absolute top-[max(1rem,env(safe-area-inset-top))] right-4 w-10 h-10 flex items-center justify-center rounded-full bg-white/15 hover:bg-white/25 text-white cursor-pointer transition-colors"
       >
-        <X size={24} />
+        <X size={22} />
       </button>
       <img
         src={url}
-        alt=""
-        className="max-w-[90vw] max-h-[90vh] rounded-lg shadow-2xl"
-        onClick={e => e.stopPropagation()}
+        alt="放大预览图"
+        className="max-w-[94vw] max-h-[86vh] object-contain rounded-xl shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
       />
     </div>
   );

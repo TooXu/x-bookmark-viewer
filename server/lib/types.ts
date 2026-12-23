@@ -49,11 +49,19 @@ export interface RawBookmark {
   sortIndex: string;
 }
 
+export type ContentTypeFilter = "all" | "article" | "image" | "video" | "link";
+export type SortMode = "bookmarked" | "posted" | "likes" | "bookmarks" | "relevance";
+export type MatchField = "text" | "article" | "preview" | "ocr" | "author" | "bio" | "link" | "topic";
+
 export interface BookmarkSummary {
   id: string;
   url: string;
   text: string;
   date: string;
+  bookmarkedDate: string;
+  bookmarkedAt: string;
+  postedDate: string;
+  postedAt: string;
   syncedAt: string;
   domain: string;
   authorHandle: string;
@@ -69,5 +77,13 @@ export interface BookmarkSummary {
     bookmarks: number;
   };
   media: string[];
+  localVideos?: string[];
   links: string[];
+  topics: string[];
+  isArticle: boolean;
+  hasImage: boolean;
+  hasVideo: boolean;
+  hasExternalLink: boolean;
+  articleTitle?: string;
+  matchedFields?: MatchField[];
 }

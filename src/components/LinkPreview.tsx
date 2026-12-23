@@ -11,7 +11,12 @@ export function LinkPreview({ link }: Props) {
   const [data, setData] = useState<PreviewData | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const load = async () => {
+  const load = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (data?.title) {
+      window.open(link, "_blank", "noopener,noreferrer");
+      return;
+    }
     if (data || loading) return;
     setLoading(true);
     try {
@@ -26,32 +31,33 @@ export function LinkPreview({ link }: Props) {
 
   return (
     <div
-      onClick={data?.title ? () => window.open(link, "_blank") : load}
-      className="bg-gray-50 border border-gray-200 rounded-md px-3 py-2 mt-2 cursor-pointer hover:border-blue-300 transition-colors text-sm"
+      onClick={load}
+      className="bg-slate-50/80 border border-slate-200/80 rounded-xl px-3 py-2 mt-2 cursor-pointer hover:border-blue-300 hover:bg-blue-50/30 transition-colors text-sm"
     >
       {loading ? (
-        <div className="flex items-center gap-2 text-gray-400">
-          <div className="w-3 h-3 border-2 border-gray-300 border-t-blue-500 rounded-full animate-spin" />
-          Loading preview...
+        <div className="flex items-center gap-2 text-slate-500 text-xs">
+          <div className="w-3 h-3 border-2 border-slate-300 border-t-blue-600 rounded-full animate-spin" />
+          正在加载链接预览...
         </div>
       ) : data?.error ? (
-        <span className="text-gray-400 text-xs">{data.error}</span>
+        <span className="text-slate-500 text-xs">{data.error}</span>
       ) : data?.title ? (
         <div>
           <div className="flex items-center gap-2">
-            {data.image && <img src={data.image} alt="" className="w-4 h-4 rounded-sm" />}
+            {data.image && <img src={data.image} alt="" className="w-4 h-4 rounded-sm object-cover" />}
             <span className="font-semibold text-blue-600 truncate">{data.title}</span>
-            <ExternalLink size={12} className="text-gray-300 shrink-0" />
+            <ExternalLink size={12} className="text-slate-400 shrink-0" />
           </div>
           {data.description && (
-            <p className="text-gray-500 mt-1 text-xs line-clamp-2">{data.description}</p>
+            <p className="text-slate-600 mt-1 text-xs line-clamp-2">{data.description}</p>
           )}
-          <p className="text-gray-400 mt-0.5 text-xs">{data.site || new URL(link).hostname}</p>
+          <p className="text-slate-500 mt-0.5 text-[11px]">{data.site || new URL(link).hostname}</p>
         </div>
       ) : (
-        <div className="flex items-center gap-2 text-gray-400">
-          <Link2 size={14} />
-          {truncateUrl(link)} — click to preview
+        <div className="flex items-center gap-2 text-slate-600 text-xs">
+          <Link2 size={14} className="text-slate-400 shrink-0" />
+          <span className="truncate">{truncateUrl(link)}</span>
+          <span className="ml-auto text-[11px] text-slate-400 shrink-0">点击预览</span>
         </div>
       )}
     </div>

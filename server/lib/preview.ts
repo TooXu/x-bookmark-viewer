@@ -1,4 +1,35 @@
-export async function fetchPreview(url: string) {
+import { readCachedPreview, writeCachedPreview } from "./enrichment";
+
+export interface PreviewResult {
+  title?: string;
+  description?: string;
+  image?: string;
+  site?: string;
+  url?: string;
+  cached?: boolean;
+  fetchedAt?: string;
+  error?: string;
+}
+
+export async function fetchPreview(
+  url: string,
+  options?: { forceRefresh?: boolean }
+): Promise<PreviewResult> {
+  if (!options?.forceRefresh) {
+    const cached = readCachedPreview(url);
+    if (cached && (cached.title || cached.description)) {
+      return {
+        title: cached.title,
+        description: cached.description,
+        image: cached.image,
+        site: cached.site,
+        url: cached.url || url,
+        cached: true,
+        fetchedAt: cached.fetchedAt,
+      };
+    }
+  }
+
   try {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 8000);
@@ -21,12 +52,29 @@ export async function fetchPreview(url: string) {
       return m ? decodeEntities(m[1]) : "";
     };
 
-    const title = getMeta("og:title") || (text.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || url;
-    const desc = (getMeta("og:description") || getMeta("description")).slice(0, 300);
+    const rawTitle =
+      getMeta("og:title") || (text.match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || url;
+    const title = decodeEntities(rawTitle).trim();
+    const desc = (getMeta("og:description") || getMeta("description")).slice(0, 300).trim();
     const image = getMeta("og:image");
     const site = getMeta("og:site_name");
+    const fetchedAt = new Date().toISOString();
 
-    return { title: decodeEntities(title), description: desc, image, site, url };
+    const result: PreviewResult = {
+      title,
+      description: desc,
+      image,
+      site,
+      url,
+      cached: false,
+      fetchedAt,
+    };
+
+    if (title || desc) {
+      writeCachedPreview(url, result);
+    }
+
+    return result;
   } catch {
     return { error: "无法访问该链接" };
   }

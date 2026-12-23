@@ -1,5 +1,35 @@
-import { useState, useEffect, useCallback } from "react";
-import type { BookmarkItem, BookmarksResponse, StatsResponse } from "../lib/types";
+import { useState, useEffect, useCallback, useRef } from "react";
+import type {
+  BookmarkItem,
+  BookmarksResponse,
+  ContentTypeFilter,
+  DateFieldMode,
+  FacetsResponse,
+  SortMode,
+  StatsResponse,
+} from "../lib/types";
+
+export interface BookmarkFilters {
+  q: string;
+  from: string;
+  to: string;
+  dateField: DateFieldMode;
+  author: string;
+  type: ContentTypeFilter;
+  topics: string[];
+  sort: SortMode;
+}
+
+export const INITIAL_FILTERS: BookmarkFilters = {
+  q: "",
+  from: "",
+  to: "",
+  dateField: "bookmarked",
+  author: "",
+  type: "all",
+  topics: [],
+  sort: "bookmarked",
+};
 
 export function useBookmarks() {
   const [items, setItems] = useState<BookmarkItem[]>([]);
@@ -7,40 +37,162 @@ export function useBookmarks() {
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(false);
-  const [filters, setFilters] = useState({ q: "", from: "", to: "", author: "" });
+  const [filters, setFilters] = useState<BookmarkFilters>(INITIAL_FILTERS);
+  const [debouncedQ, setDebouncedQ] = useState("");
+  const [highlightTerms, setHighlightTerms] = useState<string[]>([]);
+  const [typeCounts, setTypeCounts] = useState<Record<ContentTypeFilter, number>>({
+    all: 0,
+    article: 0,
+    image: 0,
+    video: 0,
+    link: 0,
+  });
+  const [topicCounts, setTopicCounts] = useState<Record<string, number>>({});
+  const abortRef = useRef<AbortController | null>(null);
 
-  const fetchBookmarks = useCallback(async (p: number, f: typeof filters) => {
+  // Debounce search text to avoid firing a network request on every single keystroke
+  useEffect(() => {
+    if (filters.q === "") {
+      setDebouncedQ("");
+      return;
+    }
+    const timer = setTimeout(() => setDebouncedQ(filters.q), 220);
+    return () => clearTimeout(timer);
+  }, [filters.q]);
+
+  const fetchBookmarks = useCallback(async (p: number, f: BookmarkFilters, qValue: string) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setLoading(true);
+    const effectiveSort: SortMode =
+      f.sort === "relevance" && !qValue.trim() ? "bookmarked" : f.sort;
+
     const params = new URLSearchParams({
-      q: f.q,
+      q: qValue,
       from: f.from,
       to: f.to,
+      dateField: f.dateField,
       author: f.author,
+      type: f.type,
+      sort: effectiveSort,
       page: String(p),
       limit: "20",
     });
+    if (f.topics.length > 0) {
+      params.set("topics", f.topics.join(","));
+    }
+
     try {
-      const res = await fetch(`/api/bookmarks?${params}`);
+      const res = await fetch(`/api/bookmarks?${params}`, { signal: controller.signal });
       const data: BookmarksResponse = await res.json();
       setItems(data.items);
       setTotal(data.total);
       setPage(data.page);
       setTotalPages(data.totalPages);
+      setHighlightTerms(data.highlightTerms || []);
+      if (data.typeCounts) setTypeCounts(data.typeCounts);
+      if (data.topicCounts) setTopicCounts(data.topicCounts);
+    } catch (e) {
+      if ((e as Error).name !== "AbortError") {
+        console.error("Failed to fetch bookmarks:", e);
+      }
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) {
+        setLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    fetchBookmarks(page, filters);
-  }, [page, filters, fetchBookmarks]);
+    fetchBookmarks(page, filters, debouncedQ);
+  }, [
+    page,
+    debouncedQ,
+    filters.from,
+    filters.to,
+    filters.dateField,
+    filters.author,
+    filters.type,
+    filters.sort,
+    filters.topics,
+    fetchBookmarks,
+  ]);
 
-  const updateFilters = (f: Partial<typeof filters>) => {
-    setFilters(prev => ({ ...prev, ...f }));
+  const updateFilters = useCallback((patch: Partial<BookmarkFilters>) => {
+    setFilters((prev) => {
+      const next = { ...prev, ...patch };
+      // When switching between bookmarked/posted sort without explicit dateField override,
+      // sync dateField to match so date filtering feels natural.
+      if (patch.sort && !patch.dateField) {
+        if (patch.sort === "posted") next.dateField = "posted";
+        else if (patch.sort === "bookmarked") next.dateField = "bookmarked";
+      }
+      // If clearing query while sorted by relevance, return to default bookmarked sort
+      if (patch.q !== undefined && !patch.q.trim() && next.sort === "relevance") {
+        next.sort = "bookmarked";
+      }
+      return next;
+    });
     setPage(1);
-  };
+  }, []);
 
-  return { items, total, page, totalPages, loading, filters, updateFilters, setPage };
+  const toggleTopic = useCallback((label: string) => {
+    setFilters((prev) => {
+      const exists = prev.topics.includes(label);
+      return {
+        ...prev,
+        topics: exists ? prev.topics.filter((t) => t !== label) : [...prev.topics, label],
+      };
+    });
+    setPage(1);
+  }, []);
+
+  const resetFilters = useCallback(() => {
+    setFilters(INITIAL_FILTERS);
+    setDebouncedQ("");
+    setPage(1);
+  }, []);
+
+  const isFiltered = Boolean(
+    filters.q.trim() ||
+      filters.author.trim() ||
+      filters.from ||
+      filters.to ||
+      filters.type !== "all" ||
+      filters.topics.length > 0
+  );
+
+  return {
+    items,
+    total,
+    page,
+    totalPages,
+    loading,
+    filters,
+    highlightTerms,
+    typeCounts,
+    topicCounts,
+    isFiltered,
+    updateFilters,
+    toggleTopic,
+    resetFilters,
+    setPage,
+  };
+}
+
+export function useFacets() {
+  const [facets, setFacets] = useState<FacetsResponse | null>(null);
+
+  useEffect(() => {
+    fetch("/api/bookmarks/facets")
+      .then((r) => r.json())
+      .then(setFacets)
+      .catch(() => {});
+  }, []);
+
+  return facets;
 }
 
 export function useStats() {
@@ -50,7 +202,7 @@ export function useStats() {
   useEffect(() => {
     setLoading(true);
     fetch("/api/stats")
-      .then(r => r.json())
+      .then((r) => r.json())
       .then(setStats)
       .finally(() => setLoading(false));
   }, []);
