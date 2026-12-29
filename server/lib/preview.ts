@@ -1,4 +1,5 @@
 import { readCachedPreview, writeCachedPreview } from "./enrichment";
+import { fetchSafeWithRedirects } from "./ssrf";
 
 export interface PreviewResult {
   title?: string;
@@ -31,14 +32,10 @@ export async function fetchPreview(
   }
 
   try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
-
-    const res = await fetch(url, {
+    const { response: res } = await fetchSafeWithRedirects(url, {
+      timeoutMs: 8000,
       headers: { "User-Agent": "Mozilla/5.0" },
-      signal: controller.signal,
     });
-    clearTimeout(timeout);
 
     const html = await res.text();
     const text = html.slice(0, 200000);

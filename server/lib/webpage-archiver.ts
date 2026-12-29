@@ -12,7 +12,7 @@ import {
 } from "./knowledge-store.js";
 import { fetchSafeWithRedirects } from "./ssrf.js";
 
-export const MAX_WEBPAGE_CHARS = 50_000;
+export const MAX_WEBPAGE_BYTES = 50 * 1024;
 export const FAILURE_COOLDOWN_MS = 7 * 24 * 3600 * 1000;
 const MAX_DOWNLOAD_BYTES = 1_500_000;
 
@@ -25,9 +25,22 @@ const SKIP_HOSTS = new Set([
   "pbs.twimg.com",
   "video.twimg.com",
   "pic.twitter.com",
+  "youtube.com",
+  "www.youtube.com",
+  "m.youtube.com",
+  "music.youtube.com",
+  "youtu.be",
+  "accounts.google.com",
+  "login.microsoftonline.com",
 ]);
 
 const SKIP_EXT_RE = /\.(png|jpe?g|gif|webp|svg|ico|mp4|mov|webm|mp3|wav|m4a|pdf|zip|tar|gz|tgz|7z|dmg|exe|apk|ipa)(\?|$)/i;
+
+const REJECT_INTERSTITIAL_TITLE_RE =
+  /^(sign in|log in|login|sign up|just a moment|attention required|access denied|403 forbidden|verifying you are human|are you a robot|security check|please wait|redirecting|-\s*youtube|youtube)(\b|$)/i;
+const REJECT_NOT_FOUND_TITLE_RE = /^(404\b|page not found|not found|页面不存在|404\s*错误)/i;
+const REJECT_ZH_INTERSTITIAL_RE = /^(登录|请登录|账号登录|安全验证|访问受限|人机验证)$/;
+const PUNCTUATION_ONLY_RE = /^[-_=*~·•|/:.\s]+$/;
 
 export function isArchivableExternalUrl(rawUrl: string): boolean {
   let u: URL;
@@ -64,9 +77,88 @@ function parseGitHubRepoTarget(rawUrl: string): { owner: string; repo: string; r
   return null;
 }
 
+function normalizeCharsetLabel(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const c = raw.trim().toLowerCase().replace(/^["']|["']$/g, "");
+  if (!c) return null;
+  if (c === "utf8" || c === "utf-8") return "utf-8";
+  if (
+    c === "gbk" ||
+    c === "gb2312" ||
+    c === "gb_2312" ||
+    c === "gb_2312-80" ||
+    c === "x-gbk" ||
+    c === "cp936" ||
+    c === "gb18030"
+  ) {
+    return "gb18030";
+  }
+  if (c === "big5" || c === "big5-hkscs") return "big5";
+  if (c === "shift_jis" || c === "shift-jis" || c === "sjis") return "shift-jis";
+  if (c === "euc-jp") return "euc-jp";
+  if (c === "euc-kr") return "euc-kr";
+  if (c === "iso-8859-1" || c === "latin1" || c === "windows-1252") return "windows-1252";
+  return c;
+}
+
+function detectCharsetFromResponse(res: Response, bytes: Uint8Array): string | null {
+  const ct = res.headers.get("content-type") || "";
+  const ctMatch = ct.match(/charset\s*=\s*([^\s;"']+)/i);
+  const fromHeader = normalizeCharsetLabel(ctMatch?.[1]);
+  if (fromHeader) return fromHeader;
+
+  // Peek first 4KB as latin1 to locate HTML <meta charset=...> or XML encoding="..."
+  const headSlice = bytes.subarray(0, Math.min(4096, bytes.byteLength));
+  const headAscii = Buffer.from(headSlice).toString("latin1");
+  const metaMatch =
+    headAscii.match(/<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i) ||
+    headAscii.match(/<meta[^>]+content\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)/i) ||
+    headAscii.match(/<\?xml[^>]+encoding\s*=\s*["']([a-zA-Z0-9._-]+)["']/i);
+  return normalizeCharsetLabel(metaMatch?.[1]);
+}
+
+function countReplacementChars(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) === 0xfffd) n++;
+  }
+  return n;
+}
+
+function decodeWithCharsetFallback(bytes: Uint8Array, declaredCharset: string | null): string {
+  if (declaredCharset && declaredCharset !== "utf-8") {
+    try {
+      return new TextDecoder(declaredCharset, { fatal: false }).decode(bytes);
+    } catch {
+      // Unsupported charset label; fall through to UTF-8
+    }
+  }
+  const utf8Text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+  // If no explicit charset was declared and UTF-8 produced significant replacement chars, try gb18030
+  if (!declaredCharset) {
+    const utf8Bad = countReplacementChars(utf8Text);
+    if (utf8Bad >= 10 || (utf8Text.length > 0 && utf8Bad / utf8Text.length > 0.02)) {
+      try {
+        const gbText = new TextDecoder("gb18030", { fatal: false }).decode(bytes);
+        const gbBad = countReplacementChars(gbText);
+        if (gbBad < utf8Bad * 0.2) {
+          return gbText;
+        }
+      } catch {
+        // ignore if gb18030 unavailable
+      }
+    }
+  }
+  return utf8Text;
+}
+
 async function readBoundedText(res: Response, maxBytes = MAX_DOWNLOAD_BYTES): Promise<string> {
   const reader = res.body?.getReader();
-  if (!reader) return await res.text();
+  if (!reader) {
+    const ab = await res.arrayBuffer();
+    const bytes = new Uint8Array(ab.slice(0, maxBytes));
+    return decodeWithCharsetFallback(bytes, detectCharsetFromResponse(res, bytes));
+  }
   const chunks: Uint8Array[] = [];
   let total = 0;
   try {
@@ -92,7 +184,8 @@ async function readBoundedText(res: Response, maxBytes = MAX_DOWNLOAD_BYTES): Pr
     merged.set(c, offset);
     offset += c.byteLength;
   }
-  return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+  const declaredCharset = detectCharsetFromResponse(res, merged);
+  return decodeWithCharsetFallback(merged, declaredCharset);
 }
 
 function htmlFragmentToMarkdown(html: string): string {
@@ -114,11 +207,9 @@ function htmlFragmentToMarkdown(html: string): string {
       textContent?: string;
     };
     if (!n) return "";
-    // TEXT_NODE
     if (n.nodeType === 3) {
       return (n.nodeValue || "").replace(/[ \t]+/g, " ");
     }
-    // ELEMENT_NODE
     if (n.nodeType !== 1) {
       return "";
     }
@@ -190,17 +281,60 @@ function htmlFragmentToMarkdown(html: string): string {
     }
   };
 
-  const md = walk(document.body)
+  return walk(document.body)
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
-  return md;
 }
 
-function truncateCleanly(text: string, maxChars = MAX_WEBPAGE_CHARS): string {
-  const chars = Array.from(text);
-  if (chars.length <= maxChars) return text;
-  return `${chars.slice(0, maxChars).join("")}\n\n> [归档正文已按 ${maxChars} 字符上限截断]`;
+export function truncateCleanlyByBytes(text: string, maxBytes = MAX_WEBPAGE_BYTES): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const kbLabel = Math.max(1, Math.floor(maxBytes / 1024));
+  const footer = `\n\n> [归档正文已按 ${kbLabel}KB UTF-8 上限截断]`;
+  const footerBytes = Buffer.byteLength(footer, "utf8");
+  const budget = Math.max(256, maxBytes - footerBytes);
+  let used = 0;
+  const out: string[] = [];
+  for (const ch of text) {
+    const b = Buffer.byteLength(ch, "utf8");
+    if (used + b > budget) break;
+    out.push(ch);
+    used += b;
+  }
+  return `${out.join("").trimEnd()}${footer}`;
+}
+
+function sanitizeArchivedTitle(rawTitle: string, extractedMd: string, fallbackSite: string): string {
+  const clean = rawTitle.replace(/\s+/g, " ").trim();
+  if (clean && !PUNCTUATION_ONLY_RE.test(clean)) {
+    return clean;
+  }
+  // Try first Markdown heading if page title was missing or bogus (e.g. "---")
+  for (const line of extractedMd.split("\n")) {
+    const m = line.match(/^#{1,3}\s+(.+)$/);
+    if (m) {
+      const candidate = m[1].replace(/\s+/g, " ").trim();
+      if (candidate && !PUNCTUATION_ONLY_RE.test(candidate)) {
+        return candidate.slice(0, 160);
+      }
+    }
+  }
+  return fallbackSite;
+}
+
+function assertArchivedQuality(title: string, content: string): void {
+  const cleanTitle = title.replace(/\s+/g, " ").trim();
+  if (REJECT_INTERSTITIAL_TITLE_RE.test(cleanTitle) || REJECT_ZH_INTERSTITIAL_RE.test(cleanTitle)) {
+    throw new Error(`BLOCKED_INTERSTITIAL: 页面疑似登录墙、验证页或视频空壳 (${cleanTitle})`);
+  }
+  if (REJECT_NOT_FOUND_TITLE_RE.test(cleanTitle)) {
+    throw new Error(`页面不存在 (${cleanTitle})`);
+  }
+  const combined = `${cleanTitle}\n${content}`;
+  const badChars = countReplacementChars(combined);
+  if (badChars > 15 || (combined.length > 0 && badChars / combined.length > 0.03)) {
+    throw new Error(`页面编码解码异常（乱码替换字符 ${badChars} 处），拒绝入库`);
+  }
 }
 
 export interface ArchiveWebpageResult {
@@ -226,7 +360,7 @@ export async function archiveExternalWebpage(
       url: rawUrl,
       urlHash: hash,
       status: "skipped",
-      error: "非外部网页链接或二进制资源，已跳过",
+      error: "非外部网页链接、视频空壳、登录页或二进制资源，已跳过",
     };
   }
 
@@ -276,8 +410,9 @@ export async function archiveExternalWebpage(
           if (response.ok) {
             const mdRaw = (await readBoundedText(response)).trim();
             if (mdRaw.length >= 40) {
-              const content = truncateCleanly(mdRaw);
+              const content = truncateCleanlyByBytes(mdRaw);
               const title = `${gh.owner}/${gh.repo} — README`;
+              assertArchivedQuality(title, content);
               const saved = writeCachedWebpage(rawUrl, {
                 title,
                 siteName: "GitHub",
@@ -319,7 +454,7 @@ export async function archiveExternalWebpage(
         url: rawUrl,
         urlHash: hash,
         status: "skipped",
-        error: "重定向目标为站内或非网页资源，已跳过",
+        error: "重定向目标为站内、登录页或非网页资源，已跳过",
       };
     }
 
@@ -367,14 +502,16 @@ export async function archiveExternalWebpage(
     const bodyText = await readBoundedText(response);
 
     if (ct.includes("text/markdown") || (ct.includes("text/plain") && !bodyText.trim().startsWith("<"))) {
-      const cleanPlain = truncateCleanly(bodyText.trim());
+      const cleanPlain = truncateCleanlyByBytes(bodyText.trim());
       if (cleanPlain.length < 40) {
         throw new Error("提取正文过短 (<40 字符)");
       }
       const hostSite = new URL(finalUrl).hostname;
       const firstLine = cleanPlain.split("\n")[0].replace(/^#+\s*/, "").slice(0, 120);
+      const title = sanitizeArchivedTitle(firstLine, cleanPlain, hostSite);
+      assertArchivedQuality(title, cleanPlain);
       const saved = writeCachedWebpage(rawUrl, {
-        title: firstLine || hostSite,
+        title,
         siteName: hostSite,
         content: cleanPlain,
         fetchedAt: nowIso,
@@ -400,8 +537,9 @@ export async function archiveExternalWebpage(
     const parsed = reader.parse();
 
     let extractedMd = "";
-    let title = parsed?.title?.trim() || rawDocTitle || new URL(finalUrl).hostname;
-    const siteName = parsed?.siteName?.trim() || new URL(finalUrl).hostname;
+    const hostSite = new URL(finalUrl).hostname;
+    const rawTitle = parsed?.title?.trim() || rawDocTitle || hostSite;
+    const siteName = parsed?.siteName?.trim() || hostSite;
 
     if (parsed?.content) {
       extractedMd = htmlFragmentToMarkdown(parsed.content);
@@ -419,14 +557,16 @@ export async function archiveExternalWebpage(
           extractedMd = candidate;
         }
       }
-      if (!title && fallbackDoc.title) title = fallbackDoc.title.trim();
     }
 
     if (Array.from(extractedMd).length < 60) {
       throw new Error("页面未提取到有效正文（可能为纯前端渲染或登录墙）");
     }
 
-    const finalContent = truncateCleanly(extractedMd);
+    const title = sanitizeArchivedTitle(rawTitle, extractedMd, siteName);
+    const finalContent = truncateCleanlyByBytes(extractedMd);
+    assertArchivedQuality(title, finalContent);
+
     const saved = writeCachedWebpage(rawUrl, {
       title,
       siteName,
@@ -446,7 +586,7 @@ export async function archiveExternalWebpage(
     return { ok: true, url: rawUrl, urlHash: hash, status: "ok", cached: false, webpage: saved };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const isBlocked = msg.startsWith("SSRF_BLOCKED");
+    const isBlocked = msg.startsWith("SSRF_BLOCKED") || msg.startsWith("BLOCKED_INTERSTITIAL");
     upsertWebpageArchiveRecord({
       url_hash: hash,
       url: rawUrl,

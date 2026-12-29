@@ -1,9 +1,13 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { readCachedWebpage } from "../server/lib/enrichment.js";
-import { getWebpageArchiveStats } from "../server/lib/knowledge-store.js";
-import { archiveExternalWebpage, isArchivableExternalUrl } from "../server/lib/webpage-archiver.js";
+import { readCachedWebpage, urlHash } from "../server/lib/enrichment.js";
+import { getWebpageArchiveRecord, getWebpageArchiveStats } from "../server/lib/knowledge-store.js";
+import {
+  archiveExternalWebpage,
+  FAILURE_COOLDOWN_MS,
+  isArchivableExternalUrl,
+} from "../server/lib/webpage-archiver.js";
 
 const DATA_DIR = process.env.X_DATA_DIR || path.join(os.homedir(), ".fieldtheory/bookmarks");
 const JSONL_PATH = path.join(DATA_DIR, "bookmarks.jsonl");
@@ -12,6 +16,7 @@ function parseArgs(argv: string[]) {
   let limit = 15;
   let concurrency = 3;
   let force = false;
+  const explicitUrls: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--limit" && argv[i + 1]) {
@@ -20,9 +25,11 @@ function parseArgs(argv: string[]) {
       concurrency = Math.min(8, Math.max(1, Number.parseInt(argv[++i], 10) || 3));
     } else if (a === "--force") {
       force = true;
+    } else if (a === "--url" && argv[i + 1]) {
+      explicitUrls.push(argv[++i]);
     }
   }
-  return { limit, concurrency, force };
+  return { limit, concurrency, force, explicitUrls };
 }
 
 interface RawRow {
@@ -30,41 +37,61 @@ interface RawRow {
   quotedTweet?: { links?: string[] } | null;
 }
 
+function isInFailureCooldown(url: string): boolean {
+  const prev = getWebpageArchiveRecord(urlHash(url));
+  if (!prev || (prev.status !== "failed" && prev.status !== "blocked")) return false;
+  const ageMs = Date.now() - new Date(prev.fetched_at).getTime();
+  return Number.isFinite(ageMs) && ageMs >= 0 && ageMs < FAILURE_COOLDOWN_MS;
+}
+
 async function main(): Promise<void> {
-  const { limit, concurrency, force } = parseArgs(process.argv.slice(2));
-  if (!fs.existsSync(JSONL_PATH)) {
-    console.log(`[prefetch:webpages] bookmarks.jsonl not found at ${JSONL_PATH}`);
-    return;
-  }
-
-  const lines = fs.readFileSync(JSONL_PATH, "utf-8").split("\n").filter((l) => l.trim());
+  const { limit, concurrency, force, explicitUrls } = parseArgs(process.argv.slice(2));
   const candidates: string[] = [];
-  const seen = new Set<string>();
+  let preFilteredCooldown = 0;
 
-  for (const line of lines) {
-    let row: RawRow;
-    try {
-      row = JSON.parse(line) as RawRow;
-    } catch {
-      continue;
+  if (explicitUrls.length > 0) {
+    for (const u of explicitUrls) {
+      if (isArchivableExternalUrl(u)) candidates.push(u);
     }
-    for (const link of row.links || []) {
-      if (!link || seen.has(link)) continue;
-      seen.add(link);
-      if (!isArchivableExternalUrl(link)) continue;
-      if (!force && readCachedWebpage(link)) continue;
-      candidates.push(link);
+  } else {
+    if (!fs.existsSync(JSONL_PATH)) {
+      console.log(`[prefetch:webpages] bookmarks.jsonl not found at ${JSONL_PATH}`);
+      return;
+    }
+
+    const lines = fs.readFileSync(JSONL_PATH, "utf-8").split("\n").filter((l) => l.trim());
+    const seen = new Set<string>();
+
+    for (const line of lines) {
+      let row: RawRow;
+      try {
+        row = JSON.parse(line) as RawRow;
+      } catch {
+        continue;
+      }
+      for (const link of row.links || []) {
+        if (!link || seen.has(link)) continue;
+        seen.add(link);
+        if (!isArchivableExternalUrl(link)) continue;
+        if (!force && readCachedWebpage(link)) continue;
+        // Pre-filter cooldown URLs BEFORE slicing to `limit` so failed/blocked heads never starve the queue
+        if (!force && isInFailureCooldown(link)) {
+          preFilteredCooldown++;
+          continue;
+        }
+        candidates.push(link);
+      }
     }
   }
 
-  const queue = candidates.slice(0, limit);
+  const queue = explicitUrls.length > 0 ? candidates : candidates.slice(0, limit);
   console.log(
-    `[prefetch:webpages] unarchived external links=${candidates.length}, processing batch=${queue.length} (concurrency=${concurrency}, force=${force})`
+    `[prefetch:webpages] actionable external links=${candidates.length} (cooldown-skipped=${preFilteredCooldown}), processing batch=${queue.length} (concurrency=${concurrency}, force=${force})`
   );
 
   let okCount = 0;
   let failCount = 0;
-  let cooldownCount = 0;
+  let cooldownCount = preFilteredCooldown;
   let cursor = 0;
 
   const workers = Array.from({ length: Math.min(concurrency, Math.max(1, queue.length)) }, async () => {

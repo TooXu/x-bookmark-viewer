@@ -1,6 +1,6 @@
 import { Request, Response, Router } from "express";
 import { readCachedWebpage } from "../lib/enrichment";
-import { isSafeUrl } from "../lib/ssrf";
+import { checkUrlSafety } from "../lib/ssrf";
 import { archiveExternalWebpage } from "../lib/webpage-archiver";
 
 const router = Router();
@@ -17,44 +17,59 @@ function isSameOriginWrite(req: Request): boolean {
   }
 }
 
-router.get("/", async (req: Request, res: Response) => {
+/**
+ * Pure read-only cache lookup. Never triggers network fetches or DB writes on GET.
+ */
+router.get("/", (req: Request, res: Response) => {
   const url = typeof req.query.url === "string" ? req.query.url.trim() : "";
-  const fetchOnMiss = req.query.fetch === "1" || req.query.fetch === "true";
-  const forceRefresh = req.query.refresh === "1" || req.query.refresh === "true";
 
   if (!url) {
     res.status(400).json({ error: "missing url parameter" });
     return;
   }
 
-  if (!forceRefresh) {
-    const cached = readCachedWebpage(url);
-    if (cached) {
-      res.json({
-        ok: true,
-        cached: true,
-        url: cached.url || url,
-        title: cached.title,
-        siteName: cached.siteName,
-        content: cached.content,
-        fetchedAt: cached.fetchedAt,
-      });
-      return;
-    }
-  }
-
-  if (!fetchOnMiss && !forceRefresh) {
-    res.status(404).json({ ok: false, cached: false, error: "该外链尚未归档正文" });
+  const cached = readCachedWebpage(url);
+  if (cached) {
+    res.json({
+      ok: true,
+      cached: true,
+      url: cached.url || url,
+      title: cached.title,
+      siteName: cached.siteName,
+      content: cached.content,
+      fetchedAt: cached.fetchedAt,
+    });
     return;
   }
 
+  res.status(404).json({ ok: false, cached: false, error: "该外链尚未归档正文" });
+});
+
+/**
+ * Explicit write endpoint to fetch and archive an external webpage on demand.
+ */
+router.post("/archive", async (req: Request, res: Response) => {
   if (!isSameOriginWrite(req)) {
     res.status(403).json({ ok: false, error: "跨站归档请求被拒绝" });
     return;
   }
 
-  if (!(await isSafeUrl(url))) {
-    res.status(403).json({ ok: false, error: "不允许访问该地址" });
+  const body = (req.body && typeof req.body === "object" ? req.body : {}) as {
+    url?: unknown;
+    forceRefresh?: unknown;
+  };
+  const url = typeof body.url === "string" ? body.url.trim() : "";
+  const forceRefresh = body.forceRefresh === true;
+
+  if (!url) {
+    res.status(400).json({ ok: false, error: "missing url in request body" });
+    return;
+  }
+
+  const safety = await checkUrlSafety(url);
+  if (!safety.safe) {
+    const code = safety.reason === "ssrf" ? 403 : safety.reason === "invalid_url" ? 400 : 502;
+    res.status(code).json({ ok: false, reason: safety.reason, error: safety.detail });
     return;
   }
 

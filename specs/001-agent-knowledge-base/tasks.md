@@ -38,12 +38,12 @@
 
 **独立验收标准**：非 X 外部链接正文自动归档进 `cache/webpages/` 并可被检索与读取；中文提问可稳定召回纯英文高相关书签与长文；未配置 Embedding 时零报错无缝回退纯 BM25；评测集 Recall@5 达标。
 
-- [x] **T015** [US4] 实现 `server/lib/ssrf.ts` 与 `server/lib/webpage-archiver.ts`：复用 SSRF 私有网络拦截（含逐跳重定向目标校验），使用 `@mozilla/readability` + `linkedom` 提取干净 Markdown 写入 `cache/webpages/<sha1>.md`（单篇 ≤ 50KB），GitHub 仓库链接优先抓取 README，失败记录写入 `webpage_archives`（7 天冷却）
-- [x] **T016** [US4] 新增 `scripts/prefetch-webpages.ts`（`npm run prefetch:webpages`）与 `server/routes/webpage.ts`（`GET /api/webpage-content`），接入 `scripts/vps-sync.sh` 定时增量归档（默认每次 `--limit 15`）
-- [x] **T017** [US4] 将 `cache/webpages/` 接入全文索引（权重 `1.6`），并在 `xbookmarks_get` 支持 `include_webpage` / `webpage_offset` 参数读取外链归档正文
-- [x] **T018** [US5] 设计并实现 `server/lib/embeddings.ts`：定义可插拔 `EmbeddingProvider`（支持 `ollama`、`openai`、`gemini`、`none`），实现长文/推文/引用/外链滑窗分块（`knowledge_chunks`）与 `content_hash` 增量缓存、L2 归一化 Float32 向量存储（`chunk_embeddings`）及内存点积余弦检索
-- [x] **T019** [US5] 新增 `scripts/build-embeddings.ts`（`npm run build:embeddings`），支持增量更新与模型切换检测；接入 BM25 + 向量 **RRF 融合排序**（`match_mode="hybrid"`，无向量或离线自动回退 `bm25`）
-- [x] **T020** [US5] 建立脱敏评测集模板 `evals/knowledge-eval.example.json`（18 道双语/跨语言/外链/硬过滤题）与评测脚本 `scripts/eval-retrieval.ts`（`npm run eval:retrieval`），验证跨语言 Recall@5 `100%`、综合 MRR 提升 `+40.2%`、硬过滤违规 `0`
+- [x] **T015** [US4] 实现 `server/lib/ssrf.ts` 与 `server/lib/webpage-archiver.ts`：复用 SSRF 私有网络拦截（含逐跳重定向校验与 DNS 故障分流，同时覆盖 `preview.ts`），使用 `@mozilla/readability` + `linkedom` 与编码自适应解码（UTF-8 / GB18030）提取干净 Markdown 写入 `cache/webpages/<sha1>.md`（单篇 ≤ 50KB UTF-8 字节），过滤视频空壳/登录墙/乱码页，GitHub 仓库优先抓取 README，失败记录写入 `webpage_archives`（7 天冷却）
+- [x] **T016** [US4] 新增 `scripts/prefetch-webpages.ts`（`npm run prefetch:webpages`，在限额切片前先过滤冷却 URL 防止队列饥饿）与 `server/routes/webpage.ts`（只读 `GET /api/webpage-content` + 同源写接口 `POST /api/webpage-content/archive`），接入 `scripts/vps-sync.sh` 定时增量归档（默认每次 `--limit 15`）
+- [x] **T017** [US4] 将 `cache/webpages/` 接入 MCP 全文索引（权重 `1.6`），在 `xbookmarks_get` 按独立 URL 返回 `webpages[]` 与分页偏移避免多外链来源混归；Web 端全文检索待 Phase 2 T008 抽离 `knowledge-core.ts` 后统一接入
+- [x] **T018** [US5] 设计并实现 `server/lib/embeddings.ts`：定义可插拔 `EmbeddingProvider`（支持 `ollama`、`openai`、`gemini`、`none`），实现长文（最多 24 块）/推文/引用/外链滑窗分块（`knowledge_chunks`）与 `content_hash` 增量缓存、L2 归一化 Float32 向量存储（`chunk_embeddings`）及按 `dbPath + readVersion` 隔离的内存余弦检索
+- [x] **T019** [US5] 新增 `scripts/build-embeddings.ts`（`npm run build:embeddings`），支持增量更新与模型切换检测；接入 BM25 + 向量 **RRF 融合排序**（`match_mode="hybrid"`，反馈乘数仅在融合后应用一次，无向量或离线自动回退 `bm25`）
+- [x] **T020** [US5] 建立脱敏合成工程回归评测集 `evals/knowledge-eval.example.json`（18 题 / 14 合成书签）与脚本 `scripts/eval-retrieval.ts`（`npm run eval:retrieval`，使用确定性 `mock:bilingual-64` 离线验证 RRF、别名扩展、5% 反馈边界与硬过滤零违规；真实全量书签泛化效果待私有 B.2 评测）
 
 ---
 

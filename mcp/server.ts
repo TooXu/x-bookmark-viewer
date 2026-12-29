@@ -10,6 +10,7 @@ import {
   parseSearchQuery,
   resolveBookmarkLookup,
   searchKnowledgeAsync,
+  tokenizeText,
 } from "./knowledge.js";
 import { maybeRefreshInBackground, syncFromVps, syncLocalServer } from "./sync.js";
 import {
@@ -288,12 +289,19 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
       const shouldPersonalize = shouldIncludeMemory && p.personalize !== false;
       const pq = parseSearchQuery(p.query || "");
 
+      const aliasQueryTerms = Array.from(
+        new Set([
+          ...pq.freeText.toLowerCase().split(/\s+/).filter(Boolean),
+          ...tokenizeText(pq.freeText, true),
+        ])
+      );
+
       const personalization = shouldPersonalize
         ? resolveQueryPersonalization({
             scope: traceOpts.scope,
             intent: p.intent,
             freeText: pq.freeText,
-            queryTerms: pq.freeText.toLowerCase().split(/\s+/).filter(Boolean),
+            queryTerms: aliasQueryTerms,
           })
         : undefined;
 
@@ -642,18 +650,21 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           }
         }
 
-        if (bm.webpageContent) {
-          lines.push("");
-          lines.push(
-            `### 外链归档正文${bm.webpageTitle ? `：《${bm.webpageTitle}》` : ""}${bm.webpageUrl ? ` (${bm.webpageUrl})` : ""}`
-          );
-          lines.push(bm.webpageContent);
-          if (bm.webpageTruncated && bm.webpageTotalLength) {
-            const nextOffset = p.webpage_offset + bm.webpageContent.length;
+        if (bm.webpages && bm.webpages.length > 0) {
+          bm.webpages.forEach((wp, wpIdx) => {
+            const label = bm.webpages!.length > 1 ? ` (${wpIdx + 1}/${bm.webpages!.length})` : "";
+            lines.push("");
             lines.push(
-              `\n> [外链正文已截断：已显示 ${p.webpage_offset}~${nextOffset} / 总长 ${bm.webpageTotalLength} 字。可传入 webpage_offset=${nextOffset} 续读]`
+              `### 外链归档正文${label}${wp.title ? `：《${wp.title}》` : ""} (${wp.url})`
             );
-          }
+            lines.push(wp.content);
+            if (wp.truncated && wp.totalLength) {
+              const nextOffset = p.webpage_offset + wp.content.length;
+              lines.push(
+                `\n> [外链正文已截断：已显示 ${p.webpage_offset}~${nextOffset} / 总长 ${wp.totalLength} 字。可传入 webpage_offset=${nextOffset} 续读]`
+              );
+            }
+          });
         }
 
         if (bm.previewText) lines.push(`\n### 外链摘要\n${bm.previewText}`);
@@ -809,7 +820,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
         `# X Bookmarks 知识库概览`,
         `- **书签总数**: ${overview.totalBookmarks} 条（收藏范围: ${overview.dateRange.oldestBookmarkedDate || "?"} ~ ${overview.dateRange.newestBookmarkedDate || "?"}）`,
         `- **X 长文全文缓存**: ${overview.articlesCached} / ${overview.articlesTotal} 篇`,
-        `- **外链正文归档**: ${overview.webpagesCached} / ${overview.externalLinksTotal} 条`,
+        `- **外链正文归档**: 覆盖 ${overview.webpagesCached} / ${overview.externalLinksTotal} 条含外链书签（已归档独立外链 ${overview.webpagesArchivedUrls} 篇）`,
         `- **已索引引用推文**: ${overview.quotedTweetsIndexed} 条`,
         `- **语义向量索引**: ${overview.embeddings.totalVectors} 向量块${overview.embeddings.models.length ? ` (${overview.embeddings.models.map((m) => `${m.model}:${m.count}`).join(", ")})` : "（当前纯 BM25 模式）"}`,
         `- **数据更新时间**: ${overview.localUpdatedAt || "未知"}`,

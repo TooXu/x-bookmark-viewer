@@ -2,6 +2,7 @@ import crypto from "crypto";
 import {
   ChunkUpsertItem,
   getEmbeddingStats,
+  getKnowledgeDbPath,
   getReadVersion,
   getStoredChunkHashesForTweet,
   loadActiveEmbeddings,
@@ -20,7 +21,7 @@ export interface EmbeddingProvider {
 
 const MAX_CHUNK_CHARS = 650;
 const CHUNK_OVERLAP = 80;
-const MAX_ARTICLE_CHUNKS = 12;
+const MAX_ARTICLE_CHUNKS = 24;
 const MAX_WEBPAGE_CHUNKS = 8;
 
 export function l2Normalize(vec: ArrayLike<number>): Float32Array {
@@ -421,6 +422,7 @@ export async function indexBookmarksEmbeddings(
 }
 
 let cachedVectorSnapshot: {
+  dbPath: string;
   readVersion: number;
   modelKey: string;
   dims: number;
@@ -429,9 +431,11 @@ let cachedVectorSnapshot: {
 } | null = null;
 
 function getCachedVectors(modelKey: string, dims: number) {
+  const dbPath = getKnowledgeDbPath();
   const rv = getReadVersion();
   if (
     cachedVectorSnapshot &&
+    cachedVectorSnapshot.dbPath === dbPath &&
     cachedVectorSnapshot.readVersion === rv &&
     cachedVectorSnapshot.modelKey === modelKey &&
     cachedVectorSnapshot.dims === dims
@@ -447,6 +451,7 @@ function getCachedVectors(modelKey: string, dims: number) {
   }
   const loaded = loadActiveEmbeddings(modelKey, targetDims);
   cachedVectorSnapshot = {
+    dbPath,
     readVersion: loaded.readVersion,
     modelKey,
     dims: targetDims,

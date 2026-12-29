@@ -668,6 +668,45 @@ export function openKnowledgeDb(): DatabaseSync {
   }
 }
 
+/**
+ * Pure read-only DB accessor that NEVER creates, migrates, or writes to `knowledge.db`.
+ * If `knowledge.db` does not exist yet, returns `missingFallback` immediately so
+ * read-only baseline modes (`X_LEARNING_MODE=0`) leave the data directory untouched.
+ */
+function withExistingKnowledgeDbReadOnly<T>(
+  missingFallback: T,
+  fn: (db: DatabaseSync) => T,
+  errorFallback: T = missingFallback
+): T {
+  const dbPath = getKnowledgeDbPath();
+  if (cachedDb && cachedDbPath === dbPath) {
+    try {
+      return fn(cachedDb);
+    } catch {
+      return errorFallback;
+    }
+  }
+  if (!fs.existsSync(dbPath)) {
+    return missingFallback;
+  }
+  let roDb: DatabaseSync | null = null;
+  try {
+    roDb = new DatabaseSync(dbPath, { readOnly: true });
+    roDb.exec("PRAGMA busy_timeout = 5000;");
+    return fn(roDb);
+  } catch {
+    return errorFallback;
+  } finally {
+    if (roDb) {
+      try {
+        roDb.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
 function bumpReadVersion(db: DatabaseSync): void {
   const row = db.prepare("SELECT value FROM knowledge_meta WHERE key = 'read_version'").get() as
     | { value: string }
@@ -679,15 +718,12 @@ function bumpReadVersion(db: DatabaseSync): void {
 }
 
 export function getReadVersion(): number {
-  try {
-    const db = openKnowledgeDb();
+  return withExistingKnowledgeDbReadOnly(0, (db) => {
     const row = db.prepare("SELECT value FROM knowledge_meta WHERE key = 'read_version'").get() as
       | { value: string }
       | undefined;
     return Number.parseInt(row?.value || "1", 10) || 1;
-  } catch {
-    return 0;
-  }
+  });
 }
 
 function computeExpiryIso(): string {
@@ -1121,10 +1157,10 @@ function insertTurnsInTx(
 }
 
 function getConsumedSignalIds(db: DatabaseSync, discussionId: string): Set<string> {
-  // Per spec: any successful primary commit's signals remain consumed even if undone.
+  // Per spec: any successful primary commit or feedback event's signals remain consumed even if undone.
   const rows = db
     .prepare(
-      "SELECT signal_ids_json FROM learning_events WHERE discussion_id = ? AND action = 'commit'"
+      "SELECT signal_ids_json FROM learning_events WHERE discussion_id = ? AND action IN ('commit', 'feedback')"
     )
     .all(discussionId) as { signal_ids_json: string }[];
   const used = new Set<string>();
@@ -2224,188 +2260,192 @@ export function searchPersonalMemory(opts: MemorySearchOptions): MemorySearchRes
     return { status: "ok", items: [], has_more: false };
   }
 
-  try {
-    const db = openKnowledgeDb();
-    // P0-1: Check authorization independently for EVERY scope queried (never leak global if unauthorized)
-    const rawScopes = scope === "global" ? ["global"] : [scope, "global"];
-    const scopes = rawScopes.filter((s) => isScopeAuthorized(s));
-    if (scopes.length === 0) {
-      return { status: "ok", items: [], has_more: false };
-    }
-    const placeholders = scopes.map(() => "?").join(",");
+  const emptyRes: MemorySearchResponse = { status: "ok", items: [], has_more: false };
+  const unavailableRes: MemorySearchResponse = { status: "unavailable", items: [], has_more: false };
 
-    const rows = db
-      .prepare(
-        `SELECT e.knowledge_id, e.scope, e.topics_json, e.current_version, e.updated_at, r.snapshot_json
-         FROM knowledge_entries e
-         JOIN knowledge_revisions r ON r.knowledge_id = e.knowledge_id AND r.version = e.current_version
-         WHERE e.deleted_at IS NULL AND e.scope IN (${placeholders})`
-      )
-      .all(...scopes) as {
-      knowledge_id: string;
-      scope: string;
-      topics_json: string;
-      current_version: number;
-      updated_at: string;
-      snapshot_json: string;
-    }[];
-
-    const srcStmt = db.prepare(
-      "SELECT kind, tweet_id FROM knowledge_sources WHERE knowledge_id = ? AND version = ? ORDER BY ordinal ASC"
-    );
-
-    const candidates: MemorySearchHit[] = [];
-
-    for (const row of rows) {
-      const snap = JSON.parse(row.snapshot_json) as StoredEntrySnapshot;
-      // Pending drafts never enter normal search
-      if (snap.acceptance === "pending") continue;
-
-      const topics = snap.topics || (JSON.parse(row.topics_json) as string[]);
-      const corpusParts = [
-        snap.question,
-        snap.conclusion,
-        topics.join(" "),
-        snap.initial_solution || "",
-        snap.user_note || "",
-        (snap.constraints || []).join(" "),
-        (snap.objections || []).join(" "),
-        (snap.applies_when || []).join(" "),
-        (snap.rejected_options || []).map((o) => `${o.option} ${o.reason}`).join(" "),
-      ];
-      const corpus = corpusParts.filter(Boolean).join(" ");
-      const corpusLower = corpus.toLowerCase();
-
-      // Strict exclusions
-      if (opts.excludedTerms.some((ex) => corpusLower.includes(ex))) continue;
-      // Strict quoted phrases
-      if (opts.phrases.some((ph) => !corpusLower.includes(ph))) continue;
-
-      // Term matching
-      let matchedCount = 0;
-      let score = 0;
-      const qLower = snap.question.toLowerCase();
-      const cLower = snap.conclusion.toLowerCase();
-      const tLower = topics.join(" ").toLowerCase();
-
-      for (const term of opts.queryTerms) {
-        let hit = false;
-        if (qLower.includes(term)) {
-          score += 4.5;
-          hit = true;
-        }
-        if (tLower.includes(term)) {
-          score += 3.5;
-          hit = true;
-        }
-        if (cLower.includes(term)) {
-          score += 3.0;
-          hit = true;
-        }
-        if (!hit && corpusLower.includes(term)) {
-          score += 1.8;
-          hit = true;
-        }
-        if (hit) matchedCount++;
+  return withExistingKnowledgeDbReadOnly(
+    emptyRes,
+    (db) => {
+      // P0-1: Check authorization independently for EVERY scope queried (never leak global if unauthorized)
+      const rawScopes = scope === "global" ? ["global"] : [scope, "global"];
+      const scopes = rawScopes.filter((s) => isScopeAuthorized(s));
+      if (scopes.length === 0) {
+        return emptyRes;
       }
+      const placeholders = scopes.map(() => "?").join(",");
 
-      if (opts.queryTerms.length > 0) {
-        if (matchedCount === 0) continue;
-        if (opts.matchMode === "all" && matchedCount < opts.queryTerms.length) continue;
-        score *= 0.4 + 0.6 * (matchedCount / opts.queryTerms.length);
-      } else {
-        score = 3.0; // matched via quoted phrase only
-      }
-
-      const srcRows = srcStmt.all(row.knowledge_id, row.current_version) as {
-        kind: string;
-        tweet_id: string | null;
+      const rows = db
+        .prepare(
+          `SELECT e.knowledge_id, e.scope, e.topics_json, e.current_version, e.updated_at, r.snapshot_json
+           FROM knowledge_entries e
+           JOIN knowledge_revisions r ON r.knowledge_id = e.knowledge_id AND r.version = e.current_version
+           WHERE e.deleted_at IS NULL AND e.scope IN (${placeholders})`
+        )
+        .all(...scopes) as {
+        knowledge_id: string;
+        scope: string;
+        topics_json: string;
+        current_version: number;
+        updated_at: string;
+        snapshot_json: string;
       }[];
-      const tweetIds = srcRows.filter((s) => s.kind === "bookmark" && s.tweet_id).map((s) => s.tweet_id!);
 
-      // If bookmark-level negative exclusions (-author:/-domain:/-tag:) match any source, exclude entry
-      if (opts.hasBookmarkExclusion && opts.bookmarkExcluded && tweetIds.some((tid) => opts.bookmarkExcluded!(tid))) {
-        continue;
-      }
+      const srcStmt = db.prepare(
+        "SELECT kind, tweet_id FROM knowledge_sources WHERE knowledge_id = ? AND version = ? ORDER BY ordinal ASC"
+      );
 
-      // If bookmark-level positive filters (author/date/type) are active, require >=1 matching bookmark source
-      if (opts.hasBookmarkFilter) {
-        if (!opts.bookmarkFilter || !tweetIds.some((tid) => opts.bookmarkFilter!(tid))) {
+      const candidates: MemorySearchHit[] = [];
+
+      for (const row of rows) {
+        const snap = JSON.parse(row.snapshot_json) as StoredEntrySnapshot;
+        // Pending drafts never enter normal search
+        if (snap.acceptance === "pending") continue;
+
+        const topics = snap.topics || (JSON.parse(row.topics_json) as string[]);
+        const corpusParts = [
+          snap.question,
+          snap.conclusion,
+          topics.join(" "),
+          snap.initial_solution || "",
+          snap.user_note || "",
+          (snap.constraints || []).join(" "),
+          (snap.objections || []).join(" "),
+          (snap.applies_when || []).join(" "),
+          (snap.rejected_options || []).map((o) => `${o.option} ${o.reason}`).join(" "),
+        ];
+        const corpus = corpusParts.filter(Boolean).join(" ");
+        const corpusLower = corpus.toLowerCase();
+
+        // Strict exclusions
+        if (opts.excludedTerms.some((ex) => corpusLower.includes(ex))) continue;
+        // Strict quoted phrases
+        if (opts.phrases.some((ph) => !corpusLower.includes(ph))) continue;
+
+        // Term matching
+        let matchedCount = 0;
+        let score = 0;
+        const qLower = snap.question.toLowerCase();
+        const cLower = snap.conclusion.toLowerCase();
+        const tLower = topics.join(" ").toLowerCase();
+
+        for (const term of opts.queryTerms) {
+          let hit = false;
+          if (qLower.includes(term)) {
+            score += 4.5;
+            hit = true;
+          }
+          if (tLower.includes(term)) {
+            score += 3.5;
+            hit = true;
+          }
+          if (cLower.includes(term)) {
+            score += 3.0;
+            hit = true;
+          }
+          if (!hit && corpusLower.includes(term)) {
+            score += 1.8;
+            hit = true;
+          }
+          if (hit) matchedCount++;
+        }
+
+        if (opts.queryTerms.length > 0) {
+          if (matchedCount === 0) continue;
+          if (opts.matchMode === "all" && matchedCount < opts.queryTerms.length) continue;
+          score *= 0.4 + 0.6 * (matchedCount / opts.queryTerms.length);
+        } else {
+          score = 3.0; // matched via quoted phrase only
+        }
+
+        const srcRows = srcStmt.all(row.knowledge_id, row.current_version) as {
+          kind: string;
+          tweet_id: string | null;
+        }[];
+        const tweetIds = srcRows.filter((s) => s.kind === "bookmark" && s.tweet_id).map((s) => s.tweet_id!);
+
+        // If bookmark-level negative exclusions (-author:/-domain:/-tag:) match any source, exclude entry
+        if (opts.hasBookmarkExclusion && opts.bookmarkExcluded && tweetIds.some((tid) => opts.bookmarkExcluded!(tid))) {
           continue;
         }
-      }
 
-      const warnings: string[] = [];
-      let allBookmarksUnavailable = tweetIds.length > 0;
-      for (const tid of tweetIds) {
-        if (opts.bookmarkExists(tid)) {
-          allBookmarksUnavailable = false;
-        } else {
-          warnings.push(`原推 ${tid} 当前不可用`);
+        // If bookmark-level positive filters (author/date/type) are active, require >=1 matching bookmark source
+        if (opts.hasBookmarkFilter) {
+          if (!opts.bookmarkFilter || !tweetIds.some((tid) => opts.bookmarkFilter!(tid))) {
+            continue;
+          }
         }
+
+        const warnings: string[] = [];
+        let allBookmarksUnavailable = tweetIds.length > 0;
+        for (const tid of tweetIds) {
+          if (opts.bookmarkExists(tid)) {
+            allBookmarksUnavailable = false;
+          } else {
+            warnings.push(`原推 ${tid} 当前不可用`);
+          }
+        }
+        if (snap.practice === "untested") warnings.push("尚未实测");
+        if (snap.practice === "failed") warnings.push(`实践失败: ${snap.practice_note || "见历史记录"}`);
+        if (snap.acceptance === "rejected") warnings.push("该方案曾被否定，仅作避坑提示");
+        if (snap.applies_when?.length) warnings.push(`适用前提: ${snap.applies_when.join("；")}`);
+        if (tweetIds.length === 0) warnings.push("个人陈述（无原推来源）");
+
+        const soleSourceUnavailable =
+          tweetIds.length > 0 && allBookmarksUnavailable && srcRows.length === tweetIds.length;
+        if (soleSourceUnavailable) warnings.push("唯一引用来源已缺失");
+
+        const role: "decision" | "caution" =
+          snap.acceptance === "rejected" || snap.practice === "failed" || soleSourceUnavailable
+            ? "caution"
+            : "decision";
+
+        const rawSnippet =
+          role === "caution"
+            ? `${snap.question} → ${snap.conclusion}`
+            : snap.conclusion;
+        const snippet =
+          Array.from(rawSnippet).length > 240
+            ? `${Array.from(rawSnippet).slice(0, 239).join("")}…`
+            : rawSnippet;
+
+        candidates.push({
+          knowledge_id: row.knowledge_id,
+          version: row.current_version,
+          scope: row.scope,
+          topics,
+          question: snap.question,
+          snippet,
+          role,
+          acceptance: snap.acceptance,
+          evidence: snap.evidence,
+          practice: snap.practice,
+          warnings,
+          source_tweet_ids: tweetIds.slice(0, 3),
+          updated_at: row.updated_at,
+          score: Math.round(score * 100) / 100,
+        });
       }
-      if (snap.practice === "untested") warnings.push("尚未实测");
-      if (snap.practice === "failed") warnings.push(`实践失败: ${snap.practice_note || "见历史记录"}`);
-      if (snap.acceptance === "rejected") warnings.push("该方案曾被否定，仅作避坑提示");
-      if (snap.applies_when?.length) warnings.push(`适用前提: ${snap.applies_when.join("；")}`);
-      if (tweetIds.length === 0) warnings.push("个人陈述（无原推来源）");
 
-      const soleSourceUnavailable =
-        tweetIds.length > 0 && allBookmarksUnavailable && srcRows.length === tweetIds.length;
-      if (soleSourceUnavailable) warnings.push("唯一引用来源已缺失");
-
-      const role: "decision" | "caution" =
-        snap.acceptance === "rejected" || snap.practice === "failed" || soleSourceUnavailable
-          ? "caution"
-          : "decision";
-
-      const rawSnippet =
-        role === "caution"
-          ? `${snap.question} → ${snap.conclusion}`
-          : snap.conclusion;
-      const snippet =
-        Array.from(rawSnippet).length > 240
-          ? `${Array.from(rawSnippet).slice(0, 239).join("")}…`
-          : rawSnippet;
-
-      candidates.push({
-        knowledge_id: row.knowledge_id,
-        version: row.current_version,
-        scope: row.scope,
-        topics,
-        question: snap.question,
-        snippet,
-        role,
-        acceptance: snap.acceptance,
-        evidence: snap.evidence,
-        practice: snap.practice,
-        warnings,
-        source_tweet_ids: tweetIds.slice(0, 3),
-        updated_at: row.updated_at,
-        score: Math.round(score * 100) / 100,
+      // Exact scope first, then relevance desc, updated_at desc, knowledge_id asc
+      candidates.sort((a, b) => {
+        const aExact = a.scope === scope ? 1 : 0;
+        const bExact = b.scope === scope ? 1 : 0;
+        if (bExact !== aExact) return bExact - aExact;
+        if (b.score !== a.score) return b.score - a.score;
+        if (b.updated_at !== a.updated_at) return b.updated_at.localeCompare(a.updated_at);
+        return a.knowledge_id.localeCompare(b.knowledge_id);
       });
-    }
 
-    // Exact scope first, then relevance desc, updated_at desc, knowledge_id asc
-    candidates.sort((a, b) => {
-      const aExact = a.scope === scope ? 1 : 0;
-      const bExact = b.scope === scope ? 1 : 0;
-      if (bExact !== aExact) return bExact - aExact;
-      if (b.score !== a.score) return b.score - a.score;
-      if (b.updated_at !== a.updated_at) return b.updated_at.localeCompare(a.updated_at);
-      return a.knowledge_id.localeCompare(b.knowledge_id);
-    });
-
-    const clampedLimit = Math.min(5, Math.max(1, opts.limit));
-    const items = candidates.slice(0, clampedLimit);
-    return {
-      status: "ok",
-      items,
-      has_more: candidates.length > clampedLimit,
-    };
-  } catch {
-    return { status: "unavailable", items: [], has_more: false };
-  }
+      const clampedLimit = Math.min(5, Math.max(1, opts.limit));
+      const items = candidates.slice(0, clampedLimit);
+      return {
+        status: "ok",
+        items,
+        has_more: candidates.length > clampedLimit,
+      };
+    },
+    unavailableRes
+  );
 }
 
 export function queryHistory(
@@ -2850,38 +2890,47 @@ export function queryHistory(
 
 export function getLearningStats() {
   if (!isLearningEnabled()) return null;
-  try {
-    const db = openKnowledgeDb();
-    const activeEntries = (
-      db.prepare("SELECT COUNT(*) AS c FROM knowledge_entries WHERE deleted_at IS NULL").get() as {
-        c: number;
-      }
-    ).c;
-    const totalEvents = (
-      db.prepare("SELECT COUNT(*) AS c FROM learning_events").get() as { c: number }
-    ).c;
-    const undoneEvents = (
-      db.prepare("SELECT COUNT(*) AS c FROM learning_events WHERE undo_of IS NOT NULL").get() as {
-        c: number;
-      }
-    ).c;
-    const traces = (
-      db.prepare("SELECT COUNT(*) AS c FROM interaction_logs").get() as { c: number }
-    ).c;
-    const activeAliases = (
-      db.prepare("SELECT COUNT(*) AS c FROM query_aliases WHERE deleted_at IS NULL").get() as {
-        c: number;
-      }
-    ).c;
-    const activeFeedback = (
-      db.prepare("SELECT COUNT(*) AS c FROM retrieval_feedback WHERE deleted_at IS NULL").get() as {
-        c: number;
-      }
-    ).c;
-    return { activeEntries, totalEvents, undoneEvents, traces, activeAliases, activeFeedback };
-  } catch {
-    return null;
-  }
+  const zeroStats = {
+    activeEntries: 0,
+    totalEvents: 0,
+    undoneEvents: 0,
+    traces: 0,
+    activeAliases: 0,
+    activeFeedback: 0,
+  };
+  return withExistingKnowledgeDbReadOnly(
+    zeroStats,
+    (db) => {
+      const activeEntries = (
+        db.prepare("SELECT COUNT(*) AS c FROM knowledge_entries WHERE deleted_at IS NULL").get() as {
+          c: number;
+        }
+      ).c;
+      const totalEvents = (
+        db.prepare("SELECT COUNT(*) AS c FROM learning_events").get() as { c: number }
+      ).c;
+      const undoneEvents = (
+        db.prepare("SELECT COUNT(*) AS c FROM learning_events WHERE undo_of IS NOT NULL").get() as {
+          c: number;
+        }
+      ).c;
+      const traces = (
+        db.prepare("SELECT COUNT(*) AS c FROM interaction_logs").get() as { c: number }
+      ).c;
+      const activeAliases = (
+        db.prepare("SELECT COUNT(*) AS c FROM query_aliases WHERE deleted_at IS NULL").get() as {
+          c: number;
+        }
+      ).c;
+      const activeFeedback = (
+        db.prepare("SELECT COUNT(*) AS c FROM retrieval_feedback WHERE deleted_at IS NULL").get() as {
+          c: number;
+        }
+      ).c;
+      return { activeEntries, totalEvents, undoneEvents, traces, activeAliases, activeFeedback };
+    },
+    null
+  );
 }
 
 // ============================================================================
@@ -2944,6 +2993,24 @@ export function getConfiguredFeedbackCap(): number {
   return Math.min(0.20, parsed);
 }
 
+const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesAliasTerm(termNorm: string, freeNorm: string, termSet: Set<string>): boolean {
+  if (!termNorm) return false;
+  if (termSet.has(termNorm)) return true;
+  if (!freeNorm) return false;
+  if (CJK_SCRIPT_RE.test(termNorm)) {
+    return termNorm.length >= 2 && freeNorm.includes(termNorm);
+  }
+  // Enforce non-alphanumeric word boundaries for ASCII/Latin aliases (prevents e.g. "rag" matching "storage")
+  const boundaryRe = new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(termNorm)}(?:[^a-z0-9]|$)`);
+  return boundaryRe.test(freeNorm);
+}
+
 export function resolveQueryPersonalization(opts: PersonalizationOptions): ResolvedPersonalization {
   const scope = validateScope(opts.scope);
   const intentNorm = opts.intent ? opts.intent.trim().toLowerCase() : null;
@@ -2975,8 +3042,7 @@ export function resolveQueryPersonalization(opts: PersonalizationOptions): Resol
     return empty;
   }
 
-  try {
-    const db = openKnowledgeDb();
+  return withExistingKnowledgeDbReadOnly(empty, (db) => {
     const rawScopes = scope === "global" ? ["global"] : [scope, "global"];
     const scopes = rawScopes.filter((s) => isScopeAuthorized(s));
     if (scopes.length === 0) return empty;
@@ -2988,7 +3054,7 @@ export function resolveQueryPersonalization(opts: PersonalizationOptions): Resol
 
     if (aliasesEnabled && (opts.freeText.trim().length > 0 || opts.queryTerms.length > 0)) {
       const freeNorm = normalizeForDedup(opts.freeText);
-      const termSet = new Set(opts.queryTerms.map((t) => t.toLowerCase()));
+      const termSet = new Set(opts.queryTerms.map((t) => normalizeForDedup(t)).filter(Boolean));
 
       const intents = intentNorm && intentNorm !== "*" ? [intentNorm, "*"] : ["*"];
       const intentPlaceholders = intents.map(() => "?").join(",");
@@ -3027,10 +3093,7 @@ export function resolveQueryPersonalization(opts: PersonalizationOptions): Resol
 
       for (const row of aliasRows) {
         // 1-hop literal/token match against the user's ORIGINAL query only (never recursive!)
-        const matched =
-          termSet.has(row.term_norm) ||
-          (row.term_norm.length >= 2 && freeNorm.includes(row.term_norm));
-        if (!matched) continue;
+        if (!matchesAliasTerm(row.term_norm, freeNorm, termSet)) continue;
 
         if (row.relation === "synonym") {
           if (expandedPhrases.length >= 3) continue; // Cap: max 3 synonym expansions
@@ -3064,32 +3127,26 @@ export function resolveQueryPersonalization(opts: PersonalizationOptions): Resol
       }
     }
 
+    // Strict (scope, intent) isolation for retrieval_feedback: NEVER inherit global feedback into project:*
     const feedbackByTweet = new Map<string, FeedbackAdjustment>();
     if (feedbackEnabled && intentNorm && intentNorm !== "*") {
       const fbRows = db
         .prepare(
-          `SELECT scope, tweet_id, direction, reason
+          `SELECT tweet_id, direction, reason
            FROM retrieval_feedback
            WHERE deleted_at IS NULL
-             AND scope IN (${scopePlaceholders})
+             AND scope = ?
              AND intent = ?
            ORDER BY created_at ASC`
         )
-        .all(...scopes, intentNorm) as {
-        scope: string;
+        .all(scope, intentNorm) as {
         tweet_id: string;
         direction: FeedbackDirection;
         reason: string;
       }[];
 
-      // Group by tweet_id; if exact project scope has feedback for a tweet, it takes precedence over global
-      const exactScopeTweets = new Set(
-        scope !== "global" ? fbRows.filter((r) => r.scope === scope).map((r) => r.tweet_id) : []
-      );
-
       const agg = new Map<string, { pos: number; neg: number; reasons: string[] }>();
       for (const r of fbRows) {
-        if (exactScopeTweets.has(r.tweet_id) && r.scope !== scope) continue;
         const cur = agg.get(r.tweet_id) || { pos: 0, neg: 0, reasons: [] };
         if (r.direction === "positive") cur.pos++;
         else cur.neg++;
@@ -3126,9 +3183,7 @@ export function resolveQueryPersonalization(opts: PersonalizationOptions): Resol
       hints,
       feedbackByTweet,
     };
-  } catch {
-    return empty;
-  }
+  });
 }
 
 // ============================================================================
@@ -3147,15 +3202,12 @@ export interface WebpageArchiveRow {
 }
 
 export function getWebpageArchiveRecord(urlHash: string): WebpageArchiveRow | null {
-  try {
-    const db = openKnowledgeDb();
+  return withExistingKnowledgeDbReadOnly<WebpageArchiveRow | null>(null, (db) => {
     const row = db
       .prepare("SELECT * FROM webpage_archives WHERE url_hash = ?")
       .get(urlHash) as WebpageArchiveRow | undefined;
     return row || null;
-  } catch {
-    return null;
-  }
+  });
 }
 
 export function upsertWebpageArchiveRecord(record: WebpageArchiveRow): void {
@@ -3184,8 +3236,7 @@ export function upsertWebpageArchiveRecord(record: WebpageArchiveRow): void {
 }
 
 export function getWebpageArchiveStats(): { ok: number; failed: number; blocked: number } {
-  try {
-    const db = openKnowledgeDb();
+  return withExistingKnowledgeDbReadOnly({ ok: 0, failed: 0, blocked: 0 }, (db) => {
     const rows = db
       .prepare("SELECT status, COUNT(*) AS c FROM webpage_archives GROUP BY status")
       .all() as { status: string; c: number }[];
@@ -3196,9 +3247,7 @@ export function getWebpageArchiveStats(): { ok: number; failed: number; blocked:
       else out.failed += r.c;
     }
     return out;
-  } catch {
-    return { ok: 0, failed: 0, blocked: 0 };
-  }
+  });
 }
 
 export type StoredChunkHashRow = {
@@ -3305,9 +3354,11 @@ export function loadActiveEmbeddings(model: string, dims: number): {
   rows: LoadedEmbeddingRow[];
   mismatchedModels: string[];
 } {
-  try {
-    const db = openKnowledgeDb();
-    const readVersion = getReadVersion();
+  return withExistingKnowledgeDbReadOnly({ readVersion: 0, rows: [], mismatchedModels: [] }, (db) => {
+    const rvRow = db.prepare("SELECT value FROM knowledge_meta WHERE key = 'read_version'").get() as
+      | { value: string }
+      | undefined;
+    const readVersion = Number.parseInt(rvRow?.value || "1", 10) || 1;
     const models = db
       .prepare("SELECT DISTINCT model FROM chunk_embeddings")
       .all() as { model: string }[];
@@ -3340,9 +3391,7 @@ export function loadActiveEmbeddings(model: string, dims: number): {
       });
     }
     return { readVersion, rows, mismatchedModels };
-  } catch {
-    return { readVersion: 0, rows: [], mismatchedModels: [] };
-  }
+  });
 }
 
 export function getEmbeddingStats(): {
@@ -3350,8 +3399,7 @@ export function getEmbeddingStats(): {
   totalVectors: number;
   models: { model: string; dims: number; count: number }[];
 } {
-  try {
-    const db = openKnowledgeDb();
+  return withExistingKnowledgeDbReadOnly({ totalChunks: 0, totalVectors: 0, models: [] }, (db) => {
     const totalChunks = (
       db.prepare("SELECT COUNT(*) AS c FROM knowledge_chunks").get() as { c: number }
     ).c;
@@ -3362,7 +3410,5 @@ export function getEmbeddingStats(): {
       .all() as { model: string; dims: number; count: number }[];
     const totalVectors = models.reduce((acc, m) => acc + m.count, 0);
     return { totalChunks, totalVectors, models };
-  } catch {
-    return { totalChunks: 0, totalVectors: 0, models: [] };
-  }
+  });
 }

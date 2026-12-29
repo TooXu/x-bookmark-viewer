@@ -110,7 +110,7 @@ function parseJsonTool(res) {
 }
 
 try {
-  // === 1. Baseline 5-tool mode (X_LEARNING_MODE=0) ===
+  // === 1. Baseline 5-tool mode (X_LEARNING_MODE=0) — ALL read-only tools must NEVER create knowledge.db ===
   const baseClient = await connectClient({ X_LEARNING_MODE: "0" });
   const baseTools = (await baseClient.listTools()).tools;
   assert.equal(baseTools.length, 5, "Baseline must expose exactly 5 tools");
@@ -124,9 +124,37 @@ try {
   assert.equal(baseSearchRes.items[0].id, "B1");
   assert.equal(baseSearchRes.memory, undefined);
   assert.equal(baseSearchRes.trace, undefined);
-  assert.equal(fs.existsSync(path.join(tmpDir, "knowledge.db")), false);
+
+  const baseOverviewRes = parseJsonTool(
+    await baseClient.callTool({
+      name: "xbookmarks_overview",
+      arguments: { response_format: "json" },
+    })
+  );
+  assert.equal(baseOverviewRes.totalBookmarks, 4);
+  assert.equal(baseOverviewRes.learning, undefined);
+
+  const baseBrowseRes = parseJsonTool(
+    await baseClient.callTool({
+      name: "xbookmarks_browse",
+      arguments: { limit: 5, response_format: "json" },
+    })
+  );
+  assert.equal(baseBrowseRes.count, 4);
+
+  const baseGetRes = parseJsonTool(
+    await baseClient.callTool({
+      name: "xbookmarks_get",
+      arguments: { ids: ["B1"], response_format: "json" },
+    })
+  );
+  assert.equal(baseGetRes.found.length, 1);
+
+  assert.equal(fs.existsSync(path.join(tmpDir, "knowledge.db")), false, "Baseline 5-tool mode must NOT create knowledge.db");
+  assert.equal(fs.existsSync(path.join(tmpDir, "knowledge.db-wal")), false);
+  assert.equal(fs.existsSync(path.join(tmpDir, "knowledge.db-shm")), false);
   await baseClient.close();
-  console.log("PASS 1: Baseline 5-tool mode completely isolated & backward-compatible");
+  console.log("PASS 1: Baseline 5-tool mode (search/overview/browse/get) is strictly read-only & creates no knowledge.db");
 
   // === 2. Default scope security (P0-1a: unset X_ALLOWED_SCOPES allows ONLY global) ===
   const defaultScopeClient = await connectClient({ X_LEARNING_MODE: "1" });

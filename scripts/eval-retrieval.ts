@@ -183,11 +183,17 @@ async function main(): Promise<void> {
 
       for (const q of queries) {
         const pq = knowledge.parseSearchQuery(q.query);
+        const aliasTerms = Array.from(
+          new Set([
+            ...pq.freeText.toLowerCase().split(/\s+/).filter(Boolean),
+            ...knowledge.tokenizeText(pq.freeText, true),
+          ])
+        );
         const pers = store.resolveQueryPersonalization({
           scope: "global",
           intent: q.intent,
           freeText: pq.freeText,
-          queryTerms: pq.freeText.toLowerCase().split(/\s+/).filter(Boolean),
+          queryTerms: aliasTerms,
           enableAliases: opts.enableAliases,
           enableFeedback: opts.enableFeedback,
           feedbackCap: opts.feedbackCap,
@@ -252,13 +258,13 @@ async function main(): Promise<void> {
       matchMode: "hybrid",
       enableAliases: true,
       enableFeedback: true,
-      feedbackCap: 0.10,
+      feedbackCap: 0.05,
     });
     const mCrossLangFull = await evaluateMode(crossLangQueries, {
       matchMode: "hybrid",
       enableAliases: true,
       enableFeedback: true,
-      feedbackCap: 0.10,
+      feedbackCap: 0.05,
     });
 
     // V13 Cap Sweep on Holdout (0%, 5%, 10%, 20%)
@@ -273,15 +279,18 @@ async function main(): Promise<void> {
       capSweep.push({ cap, metrics: hm });
     }
 
-    console.log("# Retrieval Evaluation Report (001 T020 & 002 V13)\n");
+    console.log("# Offline Synthetic Retrieval Regression Report (001 T020 & 002 V13)\n");
+    console.log("> Note: Uses deterministic `mock:bilingual-64` embeddings on a small sanitized fixture to validate");
+    console.log("> RRF fusion, alias bridging, feedback bounds, and hard filters offline. Real-corpus generalization");
+    console.log("> across all personal bookmarks requires a private real-model benchmark (Direction B.2).\n");
     console.log(`- Queries: ${allQueries.length} total (${crossLangQueries.length} cross-language, ${holdoutQueries.length} holdout)`);
-    console.log(`- Corpus: ${suite.bookmarks.length} bookmarks (incl. X Article, Quoted Tweet, Archived Webpage)\n`);
+    console.log(`- Corpus: ${suite.bookmarks.length} synthetic bookmarks (incl. X Article, Quoted Tweet, Archived Webpage)\n`);
     console.log("| Mode | Recall@5 | MRR | Hard-Filter Violations |");
     console.log("| --- | ---: | ---: | ---: |");
     console.log(`| 1. Pure BM25 Baseline | ${(mBaseline.recallAt5 * 100).toFixed(1)}% | ${mBaseline.mrr.toFixed(3)} | ${mBaseline.hardFilterViolations} |`);
     console.log(`| 2. BM25 + Query Aliases (002) | ${(mAliases.recallAt5 * 100).toFixed(1)}% | ${mAliases.mrr.toFixed(3)} | ${mAliases.hardFilterViolations} |`);
     console.log(`| 3. Hybrid BM25 + Vector RRF (001) | ${(mHybridNoAlias.recallAt5 * 100).toFixed(1)}% | ${mHybridNoAlias.mrr.toFixed(3)} | ${mHybridNoAlias.hardFilterViolations} |`);
-    console.log(`| 4. Full Direction B (RRF + Aliases + 10% Feedback) | ${(mFull.recallAt5 * 100).toFixed(1)}% | ${mFull.mrr.toFixed(3)} | ${mFull.hardFilterViolations} |`);
+    console.log(`| 4. Full Direction B (RRF + Aliases + 5% Feedback) | ${(mFull.recallAt5 * 100).toFixed(1)}% | ${mFull.mrr.toFixed(3)} | ${mFull.hardFilterViolations} |`);
     console.log(`| └─ Cross-Language Subset (${crossLangQueries.length} Qs) | ${(mCrossLangFull.recallAt5 * 100).toFixed(1)}% | ${mCrossLangFull.mrr.toFixed(3)} | ${mCrossLangFull.hardFilterViolations} |\n`);
 
     console.log("## V13 Holdout Feedback Cap Sweep\n");

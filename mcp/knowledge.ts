@@ -3,7 +3,11 @@ import os from "os";
 import path from "path";
 import { EmbeddingProvider, searchSemanticRankings } from "../server/lib/embeddings.js";
 import { getEnrichmentVersionKey, loadEnrichmentIndex, urlHash } from "../server/lib/enrichment.js";
-import { FeedbackAdjustment, getEmbeddingStats } from "../server/lib/knowledge-store.js";
+import {
+  FeedbackAdjustment,
+  getEmbeddingStats,
+  getWebpageArchiveStats,
+} from "../server/lib/knowledge-store.js";
 import { ALL_TOPIC_LABELS, classifyTopics, detectContentFlags } from "../server/lib/topics.js";
 
 export const DATA_DIR = process.env.X_DATA_DIR || path.join(os.homedir(), ".fieldtheory/bookmarks");
@@ -51,6 +55,13 @@ interface RawBookmarkRow {
 export type KnowledgeTypeFilter = "all" | "article" | "image" | "video" | "link";
 export type KnowledgeSortMode = "relevance" | "bookmarked" | "posted" | "likes" | "bookmarks";
 
+export interface ArchivedWebpageEntry {
+  url: string;
+  title: string;
+  siteName: string;
+  content: string;
+}
+
 export interface KnowledgeDoc {
   id: string;
   url: string;
@@ -58,6 +69,7 @@ export interface KnowledgeDoc {
   quotedTweet: QuotedTweet | null;
   articleTitle: string;
   articleContent: string;
+  webpages: ArchivedWebpageEntry[];
   webpageTitle: string;
   webpageContent: string;
   webpageUrl: string;
@@ -400,9 +412,10 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     const articleContent = cachedArticle?.content || "";
 
     const previewParts: string[] = [];
+    const webpages: ArchivedWebpageEntry[] = [];
+    const seenWebpageUrl = new Set<string>();
     const webpageTitleParts: string[] = [];
     const webpageBodyParts: string[] = [];
-    let primaryWebpageUrl = "";
     for (const l of links) {
       const pv = enriched.previews.get(l) || enriched.previews.get(urlHash(l));
       if (pv) {
@@ -412,11 +425,21 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       }
       const wp = enriched.webpages.get(l) || enriched.webpages.get(urlHash(l));
       if (wp && wp.content) {
-        if (!primaryWebpageUrl) primaryWebpageUrl = wp.url || l;
-        if (wp.title) webpageTitleParts.push(wp.title);
-        webpageBodyParts.push(wp.content);
+        const resolvedUrl = wp.url || l;
+        if (!seenWebpageUrl.has(resolvedUrl)) {
+          seenWebpageUrl.add(resolvedUrl);
+          webpages.push({
+            url: resolvedUrl,
+            title: wp.title || "",
+            siteName: wp.siteName || "",
+            content: wp.content,
+          });
+          if (wp.title) webpageTitleParts.push(wp.title);
+          webpageBodyParts.push(wp.content);
+        }
       }
     }
+    const primaryWebpageUrl = webpages.length === 1 ? webpages[0].url : "";
     const previewText = previewParts.join(" ");
     const webpageTitle = webpageTitleParts.join(" · ");
     const webpageContent = webpageBodyParts.join("\n\n---\n\n");
@@ -452,6 +475,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       quotedTweet,
       articleTitle,
       articleContent,
+      webpages,
       webpageTitle,
       webpageContent,
       webpageUrl: primaryWebpageUrl,
@@ -1151,20 +1175,47 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
   );
 }
 
+function applyFeedbackOnceToHits(
+  hits: InternalRankedHit[],
+  feedbackByTweet?: Map<string, FeedbackAdjustment>
+): { hits: InternalRankedHit[]; adjustedIds: string[] } {
+  if (!feedbackByTweet || feedbackByTweet.size === 0) {
+    return { hits, adjustedIds: [] };
+  }
+  const adjustedIds: string[] = [];
+  const nextHits = hits.map((h) => {
+    const fb = feedbackByTweet.get(h.doc.id);
+    if (!fb || h.score <= 0 || fb.multiplier === 1) return h;
+    adjustedIds.push(h.doc.id);
+    return {
+      ...h,
+      score: Math.round(h.score * fb.multiplier * 100) / 100,
+      feedbackMultiplier: Math.round(fb.multiplier * 1000) / 1000,
+    };
+  });
+  if (adjustedIds.length > 0) {
+    nextHits.sort((a, b) => b.score - a.score || b.doc._bmMs - a.doc._bmMs);
+  }
+  return { hits: nextHits, adjustedIds };
+}
+
 /**
  * Async search supporting BM25 + Vector Cosine RRF (`matchMode: "hybrid"`),
  * seamlessly degrading to pure BM25 whenever embeddings are unconfigured or offline.
+ *
+ * Feedback multiplier is ALWAYS applied at most ONCE at the final ranking stage
+ * (never pre-applied to BM25 ranks before RRF fusion).
  */
 export async function searchKnowledgeAsync(params: SearchParams): Promise<SearchResultPayload> {
   const limit = Math.min(30, Math.max(1, params.limit ?? 10));
   const offset = Math.max(0, params.offset ?? 0);
-  const lex = runLexicalSearchInternal(params);
 
   const effectiveMode =
     params.matchMode ||
     ((process.env.X_DEFAULT_MATCH_MODE || "").trim().toLowerCase() === "hybrid" ? "hybrid" : "bm25");
 
-  if (effectiveMode !== "hybrid" || lex.queryTerms.length === 0) {
+  if (effectiveMode !== "hybrid") {
+    const lex = runLexicalSearchInternal(params);
     const mode: SearchResultPayload["retrievalMode"] =
       lex.queryTerms.length === 0 ? "filter_only" : effectiveMode === "all" ? "all" : "bm25";
     return formatSearchResultsPage(
@@ -1179,29 +1230,46 @@ export async function searchKnowledgeAsync(params: SearchParams): Promise<Search
     );
   }
 
+  // Run lexical BM25 WITHOUT feedback distortion so RRF uses un-skewed lexical ranks
+  const lexRaw = runLexicalSearchInternal({ ...params, feedbackByTweet: undefined });
+
+  if (lexRaw.queryTerms.length === 0) {
+    return formatSearchResultsPage(
+      lexRaw.hits,
+      lexRaw.pq,
+      lexRaw.queryTerms,
+      lexRaw.expandedTerms,
+      limit,
+      offset,
+      "filter_only",
+      []
+    );
+  }
+
   // Note: ONLY raw freeText (never private learned aliases) is sent to the embedding provider
-  const sem = await searchSemanticRankings(lex.pq.freeText, {
-    allowedTweetIds: lex.eligibleDocIds,
+  const sem = await searchSemanticRankings(lexRaw.pq.freeText, {
+    allowedTweetIds: lexRaw.eligibleDocIds,
     topK: 100,
     providerOverride: params.providerOverride,
   });
 
   if (!sem.available || sem.ranked.length === 0) {
+    const fallback = applyFeedbackOnceToHits(lexRaw.hits, params.feedbackByTweet);
     return formatSearchResultsPage(
-      lex.hits,
-      lex.pq,
-      lex.queryTerms,
-      lex.expandedTerms,
+      fallback.hits,
+      lexRaw.pq,
+      lexRaw.queryTerms,
+      lexRaw.expandedTerms,
       limit,
       offset,
       sem.available ? "hybrid_rrf" : "bm25_fallback",
-      lex.feedbackAdjustedIds
+      fallback.adjustedIds
     );
   }
 
   const RRF_K = 60;
   const bm25RankById = new Map<string, { rank: number; hit: InternalRankedHit }>();
-  lex.hits.forEach((h, idx) => {
+  lexRaw.hits.forEach((h, idx) => {
     bm25RankById.set(h.doc.id, { rank: idx + 1, hit: h });
   });
 
@@ -1212,10 +1280,10 @@ export async function searchKnowledgeAsync(params: SearchParams): Promise<Search
 
   const unionIds = new Set<string>([...bm25RankById.keys(), ...vecRankById.keys()]);
   const fusedHits: InternalRankedHit[] = [];
-  const fusedFeedbackIds = new Set<string>(lex.feedbackAdjustedIds);
+  const fusedFeedbackIds: string[] = [];
 
   for (const tid of unionIds) {
-    const doc = lex.index.byId.get(tid);
+    const doc = lexRaw.index.byId.get(tid);
     if (!doc) continue;
 
     const bm = bm25RankById.get(tid);
@@ -1228,12 +1296,13 @@ export async function searchKnowledgeAsync(params: SearchParams): Promise<Search
     // Scale RRF (~0.01..0.033) to readable ~10..33 range with tiny engagement tie-breaker
     let displayScore = rrfScore * 1000 + 0.02 * Math.log10(doc.engagement.likes + doc.engagement.bookmarks + 1);
 
+    // Apply bounded intent-scoped feedback ONCE at the final post-RRF stage
     let feedbackMultiplier: number | undefined;
     const fb = params.feedbackByTweet?.get(tid);
-    if (fb && fb.multiplier !== 1) {
+    if (fb && displayScore > 0 && fb.multiplier !== 1) {
       displayScore *= fb.multiplier;
       feedbackMultiplier = Math.round(fb.multiplier * 1000) / 1000;
-      fusedFeedbackIds.add(tid);
+      fusedFeedbackIds.push(tid);
     }
 
     const fields = new Set<string>(bm?.hit.matchedFields || []);
@@ -1257,13 +1326,13 @@ export async function searchKnowledgeAsync(params: SearchParams): Promise<Search
 
   return formatSearchResultsPage(
     fusedHits,
-    lex.pq,
-    lex.queryTerms,
-    lex.expandedTerms,
+    lexRaw.pq,
+    lexRaw.queryTerms,
+    lexRaw.expandedTerms,
     limit,
     offset,
     "hybrid_rrf",
-    Array.from(fusedFeedbackIds)
+    fusedFeedbackIds
   );
 }
 
@@ -1340,6 +1409,15 @@ export function browseKnowledge(params: BrowseParams) {
   };
 }
 
+export interface BookmarkWebpageDetail {
+  url: string;
+  title: string;
+  siteName: string;
+  content: string;
+  totalLength: number;
+  truncated: boolean;
+}
+
 export interface BookmarkDetailItem {
   id: string;
   url: string;
@@ -1358,6 +1436,7 @@ export interface BookmarkDetailItem {
   articleContent?: string;
   articleTotalLength?: number;
   articleTruncated?: boolean;
+  webpages?: BookmarkWebpageDetail[];
   webpageTitle?: string;
   webpageUrl?: string;
   webpageContent?: string;
@@ -1407,13 +1486,23 @@ export function getBookmarkDetails(
       articleTruncated = articleOffset + maxArticleChars < doc.articleContent.length;
     }
 
-    let webpageSlice: string | undefined;
-    let webpageTruncated = false;
-    if (includeWebpage && doc.webpageContent) {
-      const slice = doc.webpageContent.slice(webpageOffset, webpageOffset + maxWebpageChars);
-      webpageSlice = slice;
-      webpageTruncated = webpageOffset + maxWebpageChars < doc.webpageContent.length;
+    let webpageDetails: BookmarkWebpageDetail[] | undefined;
+    if (includeWebpage && doc.webpages.length > 0) {
+      webpageDetails = doc.webpages.map((wp) => {
+        const slice = wp.content.slice(webpageOffset, webpageOffset + maxWebpageChars);
+        return {
+          url: wp.url,
+          title: wp.title,
+          siteName: wp.siteName,
+          content: slice,
+          totalLength: wp.content.length,
+          truncated: webpageOffset + maxWebpageChars < wp.content.length,
+        };
+      });
     }
+
+    // Preserve legacy single-webpage fields ONLY when exactly 1 webpage exists (prevents multi-URL misattribution!)
+    const singleWp = webpageDetails && webpageDetails.length === 1 ? webpageDetails[0] : undefined;
 
     found.push({
       id: doc.id,
@@ -1437,13 +1526,14 @@ export function getBookmarkDetails(
             articleTruncated,
           }
         : {}),
-      ...(doc.webpageTitle ? { webpageTitle: doc.webpageTitle } : {}),
-      ...(doc.webpageUrl ? { webpageUrl: doc.webpageUrl } : {}),
-      ...(webpageSlice !== undefined
+      ...(webpageDetails && webpageDetails.length > 0 ? { webpages: webpageDetails } : {}),
+      ...(singleWp
         ? {
-            webpageContent: webpageSlice,
-            webpageTotalLength: doc.webpageContent.length,
-            webpageTruncated,
+            ...(singleWp.title ? { webpageTitle: singleWp.title } : {}),
+            webpageUrl: singleWp.url,
+            webpageContent: singleWp.content,
+            webpageTotalLength: singleWp.totalLength,
+            webpageTruncated: singleWp.truncated,
           }
         : {}),
       ...(doc.previewText ? { previewText: doc.previewText } : {}),
@@ -1468,12 +1558,16 @@ export function getKnowledgeOverview() {
   let webpagesCached = 0;
   let externalLinksTotal = 0;
   let quotedCount = 0;
+  const archivedUniqueUrls = new Set<string>();
 
   for (const doc of index.docs) {
     if (doc.isArticle) articlesTotal++;
     if (doc.articleContent) articlesCached++;
     if (doc.hasExternalLink) externalLinksTotal++;
-    if (doc.webpageContent) webpagesCached++;
+    if (doc.webpages.length > 0) {
+      webpagesCached++;
+      for (const wp of doc.webpages) archivedUniqueUrls.add(wp.url);
+    }
     if (doc.quotedTweet?.text) quotedCount++;
 
     for (const t of doc.topics) {
@@ -1510,6 +1604,8 @@ export function getKnowledgeOverview() {
   const oldest = index.docs[index.docs.length - 1];
 
   const embeddings = getEmbeddingStats();
+  const webpageArchiveStats = getWebpageArchiveStats();
+  const webpagesArchivedUrls = Math.max(archivedUniqueUrls.size, webpageArchiveStats.ok);
 
   return {
     totalBookmarks: index.docs.length,
@@ -1517,6 +1613,8 @@ export function getKnowledgeOverview() {
     articlesCached,
     externalLinksTotal,
     webpagesCached,
+    webpagesArchivedUrls,
+    webpageArchiveStats,
     quotedTweetsIndexed: quotedCount,
     embeddings,
     dateRange: {

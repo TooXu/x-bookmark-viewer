@@ -26,19 +26,25 @@ export function isPrivateIp(ip: string): boolean {
   );
 }
 
-export async function isSafeUrl(raw: string): Promise<boolean> {
+export type UrlSafetyResult =
+  | { safe: true }
+  | { safe: false; reason: "ssrf" | "dns_error" | "invalid_url"; detail: string };
+
+export async function checkUrlSafety(raw: string): Promise<UrlSafetyResult> {
   let u: URL;
   try {
     u = new URL(raw);
   } catch {
-    return false;
+    return { safe: false, reason: "invalid_url", detail: `无效 URL: '${raw}'` };
   }
-  if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+  if (u.protocol !== "http:" && u.protocol !== "https:") {
+    return { safe: false, reason: "invalid_url", detail: `不支持的协议 '${u.protocol}'` };
+  }
 
   const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
   const allowLoopbackForTest = process.env.X_ALLOW_LOOPBACK_FOR_TEST === "1";
   if (allowLoopbackForTest && (host === "127.0.0.1" || host === "localhost")) {
-    return true;
+    return { safe: true };
   }
 
   if (
@@ -47,15 +53,33 @@ export async function isSafeUrl(raw: string): Promise<boolean> {
     host.endsWith(".local") ||
     host.endsWith(".internal")
   ) {
-    return false;
+    return { safe: false, reason: "ssrf", detail: `禁止访问本机或内网主机 '${host}'` };
+  }
+
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) {
+      return { safe: false, reason: "ssrf", detail: `禁止访问私网 IP '${host}'` };
+    }
+    return { safe: true };
   }
 
   try {
-    const addrs = net.isIP(host) ? [{ address: host }] : await dns.lookup(host, { all: true });
-    return addrs.length > 0 && !addrs.some((a) => isPrivateIp(a.address));
-  } catch {
-    return false;
+    const addrs = await dns.lookup(host, { all: true });
+    if (addrs.length === 0) {
+      return { safe: false, reason: "dns_error", detail: `DNS 未解析到任何记录 (${host})` };
+    }
+    if (addrs.some((a) => isPrivateIp(a.address))) {
+      return { safe: false, reason: "ssrf", detail: `域名 '${host}' 解析到私网地址` };
+    }
+    return { safe: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { safe: false, reason: "dns_error", detail: `DNS 解析失败 (${host}): ${msg}` };
   }
+}
+
+export async function isSafeUrl(raw: string): Promise<boolean> {
+  return (await checkUrlSafety(raw)).safe;
 }
 
 export interface SafeFetchOptions {
@@ -71,6 +95,8 @@ export interface SafeFetchResponse {
 
 /**
  * Fetches an external URL while validating EVERY redirect hop against SSRF rules.
+ * Distinguishes true SSRF blocks (`SSRF_BLOCKED:`) from DNS failures (`DNS_ERROR:`)
+ * and invalid URLs (`INVALID_URL:`).
  */
 export async function fetchSafeWithRedirects(
   initialUrl: string,
@@ -81,8 +107,15 @@ export async function fetchSafeWithRedirects(
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    if (!(await isSafeUrl(currentUrl))) {
-      throw new Error(`SSRF_BLOCKED: URL '${currentUrl}' points to a disallowed or private host`);
+    const safety = await checkUrlSafety(currentUrl);
+    if (!safety.safe) {
+      if (safety.reason === "ssrf") {
+        throw new Error(`SSRF_BLOCKED: ${safety.detail}`);
+      }
+      if (safety.reason === "dns_error") {
+        throw new Error(`DNS_ERROR: ${safety.detail}`);
+      }
+      throw new Error(`INVALID_URL: ${safety.detail}`);
     }
 
     const res = await fetch(currentUrl, {
