@@ -23,12 +23,12 @@
 **独立验收标准**：可在 Web 端与本地 Agent 两处为任意书签写 Markdown 笔记、加星标、打自定义标签、归入专题合集；笔记/标签立刻进入高权重搜索；Web 端可见 `quotedTweet` 引用原文；Mac 与 VPS 间 `knowledge.db` 行级合并零丢失。
 
 - [x] **T006** [Infra] 确认 VPS Node.js 版本并选定 SQLite 驱动（采用 Node 内置 `node:sqlite`），在 `server/lib/knowledge-store.ts` 实现 `knowledge.db` 自动初始化（WAL 模式）与 schema 迁移版本管理（v1–v3）
-- [ ] **T007** [US3] 在 `server/lib/knowledge-store.ts` 实现 `bookmark_annotations`、`note_revisions`、`bookmark_tags`、`collections`、`collection_items` 的事务 CRUD（含覆盖旧笔记前自动留痕 `note_revisions`）与 `exportDelta` / `mergeDelta`（LWW by `updated_at`）
-- [ ] **T008** [Infra] 抽离共享内核 `server/lib/knowledge-core.ts`：统一上游加载 + `knowledge.db` 叠加 + BM25 检索（赋予个人笔记与自定义标签最高权重 `4.5`），让 `server/routes/bookmarks.ts` 与 `mcp/knowledge.ts` 共同复用，消除重复代码
-- [ ] **T009** [US3] 在 `mcp/index.ts` 注册 3 个写入工具：`xbookmarks_annotate`（默认 `append` 防误覆写）、`xbookmarks_tag`、`xbookmarks_collect`，并更新 `xbookmarks_search` / `xbookmarks_browse` / `xbookmarks_overview` 支持自定义标签、合集、星标与笔记过滤
-- [ ] **T010** [US3] 新增 `server/routes/knowledge.ts`（实现 `contracts/rest-api.md` 中的笔记/标签/合集/增量合并接口，写操作强制同源校验），扩展 `GET /api/bookmarks` 与 `/api/bookmarks/facets` 返回 `quotedTweet` 与知识层字段
-- [ ] **T011** [US3] 升级前端 `src/components/BookmarkCard.tsx`：渲染 `quotedTweet` 引用推文卡片；在卡片操作栏与展开区增加星标按钮、自定义标签编辑、所属合集选择与 Markdown 个人笔记编辑保存
-- [ ] **T012** [US3] 升级前端 `src/components/FilterBar.tsx` 与 `src/hooks/useBookmarks.ts`：新增「合集 / 自定义标签 / 仅星标 / 仅有笔记」筛选入口
+- [x] **T007** [US3] 在 `server/lib/knowledge-store.ts` 升级 schema v4 并实现 `bookmark_annotations`、`note_revisions`、`bookmark_tags`、`collections`、`collection_items` 的事务 CRUD（含覆盖旧笔记前自动留痕 `note_revisions`）与只读叠加加载（远程单库共享模式下 LWW 合并脚本待需要离线双向同步时按需补充）
+- [ ] **T008** [Infra] 抽离共享内核 `server/lib/knowledge-core.ts`：统一上游加载 + `knowledge.db` 叠加 + BM25 检索（目前已在 `server/lib/loader.ts` + `server/lib/search.ts` 与 `mcp/knowledge.ts` 两端双双接入个人笔记/标签权重 `4.5` 与归档外链，后续可再做代码合并去重）
+- [ ] **T009** [US3] 在 `mcp/index.ts` 注册统一的 `xbookmarks_organize`（批注/星标/标签/合集写工具），并扩展 `xbookmarks_search` / `xbookmarks_browse` 筛选参数（读路径已全量接入 `note` / `starred` / `customTags` / `collections` 与 `4.5` 权重检索）
+- [x] **T010** [US3] 新增 `server/routes/knowledge.ts`（实现 `contracts/rest-api.md` 中的笔记/历史版本/标签/合集接口，写操作强制同源校验），扩展 `GET /api/bookmarks` 与 `/api/bookmarks/facets` 返回 `quotedTweet`、归档外链与知识层字段
+- [x] **T011** [US3] 升级前端 `src/components/BookmarkCard.tsx` 与 `src/components/BookmarkKnowledgePanel.tsx`：渲染 `quotedTweet` 引用推文卡片；在卡片操作栏与展开区增加一键星标、自定义标签编辑、所属合集选择、Markdown 笔记编辑与历史版本恢复、外链归档阅读器与 002 关联决策回链卡片
+- [x] **T012** [US3] 升级前端 `src/components/FilterBar.tsx` 与 `src/hooks/useBookmarks.ts`：新增「星标 / 有笔记 / 有关联决策 / 阅读状态 / 专题合集（含新建删除） / 自定义标签」筛选入口
 - [ ] **T013** [US3] 编写 `scripts/sync-knowledge-db.ts` 并在 `mcp/sync.ts` 与 `scripts/pull-from-vps.sh` 中集成 Mac ↔ VPS 行级增量双向同步；编写冲突合并单元测试（双端并发编辑同一条笔记验证 LWW + `note_revisions` 留痕）
 - [ ] **T014** [Verify] 部署 Phase 2 到 VPS，验证 Web 端写笔记 → Mac Agent `xbookmarks_sync` 立即搜到；Mac Agent `xbookmarks_annotate` → 同步后 Web 端立即可见
 

@@ -26,6 +26,28 @@ export interface BookmarkMedia {
   height: number;
 }
 
+export interface QuotedTweet {
+  id?: string;
+  url?: string;
+  text: string;
+  authorHandle: string;
+  authorName: string;
+  postedAt?: string;
+}
+
+export type ReadStatus = "unread" | "reading" | "read" | "archived";
+
+export interface BookmarkCollectionRef {
+  id: string;
+  name: string;
+}
+
+export interface ArchivedWebpageMeta {
+  url: string;
+  title: string;
+  siteName: string;
+}
+
 export interface RawBookmark {
   id: string;
   tweetId: string;
@@ -47,16 +69,30 @@ export interface RawBookmark {
   tags: string[];
   ingestedVia: string;
   sortIndex: string;
+  quotedTweet?: QuotedTweet | null;
 }
 
 export type ContentTypeFilter = "all" | "article" | "image" | "video" | "link";
 export type SortMode = "bookmarked" | "posted" | "likes" | "bookmarks" | "relevance";
-export type MatchField = "text" | "article" | "preview" | "ocr" | "author" | "bio" | "link" | "topic";
+export type MatchField =
+  | "text"
+  | "quoted"
+  | "article"
+  | "webpage"
+  | "preview"
+  | "ocr"
+  | "note"
+  | "customTag"
+  | "author"
+  | "bio"
+  | "link"
+  | "topic";
 
 export interface BookmarkSummary {
   id: string;
   url: string;
   text: string;
+  quotedTweet?: QuotedTweet;
   date: string;
   bookmarkedDate: string;
   bookmarkedAt: string;
@@ -85,5 +121,14 @@ export interface BookmarkSummary {
   hasVideo: boolean;
   hasExternalLink: boolean;
   articleTitle?: string;
+  archivedWebpages?: ArchivedWebpageMeta[];
+  hasArchivedWebpage?: boolean;
+  note?: string;
+  summary?: string;
+  starred?: boolean;
+  readStatus?: ReadStatus;
+  customTags?: string[];
+  collections?: BookmarkCollectionRef[];
+  learningCount?: number;
   matchedFields?: MatchField[];
 }

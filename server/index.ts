@@ -4,8 +4,10 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { loadBookmarks } from "./lib/loader";
-import { isLearningEnabled } from "./lib/knowledge-store";
+import { isLearningEnabled, isLearningUiEnabled } from "./lib/knowledge-store";
 import bookmarksRouter from "./routes/bookmarks";
+import knowledgeRouter from "./routes/knowledge";
+import learningRouter from "./routes/learning";
 import statsRouter from "./routes/stats";
 import previewRouter from "./routes/preview";
 import articleRouter from "./routes/article";
@@ -21,7 +23,14 @@ const app = express();
 const PORT = Number(process.env.PORT) || 8744;
 const HOST = process.env.HOST || "127.0.0.1";
 
-app.use("/api", cors());
+// Disable permissive CORS on /api/learning per 002 privacy contract
+app.use("/api", (req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith("/learning")) {
+    next();
+    return;
+  }
+  cors()(req, res, next);
+});
 app.use(express.json({ limit: "1mb" }));
 
 // Return JSON-RPC parse error instead of HTML if malformed JSON hits /mcp
@@ -45,6 +54,10 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 });
 
 app.use("/api/bookmarks", bookmarksRouter);
+app.use("/api/knowledge", knowledgeRouter);
+if (isLearningEnabled() && isLearningUiEnabled()) {
+  app.use("/api/learning", learningRouter);
+}
 app.use("/api/stats", statsRouter);
 app.use("/api/preview", previewRouter);
 app.use("/api/article-content", articleRouter);

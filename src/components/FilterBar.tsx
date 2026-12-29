@@ -12,8 +12,22 @@ import {
   RotateCcw,
   Loader2,
   SlidersHorizontal,
+  Star,
+  StickyNote,
+  Folder,
+  FolderPlus,
+  Hash,
+  Brain,
+  Trash2,
+  Check,
 } from "lucide-react";
-import type { AuthorFacet, ContentTypeFilter } from "../lib/types";
+import type {
+  AuthorFacet,
+  CollectionFacet,
+  ContentTypeFilter,
+  KnowledgeCounts,
+  ReadStatus,
+} from "../lib/types";
 import type { BookmarkFilters } from "../hooks/useBookmarks";
 import { SortSelect } from "./SortSelect";
 import { AuthorCombobox } from "./AuthorCombobox";
@@ -28,9 +42,14 @@ interface Props {
   topicList: string[];
   typeCounts: Record<ContentTypeFilter, number>;
   topicCounts: Record<string, number>;
+  customTags: { tag: string; count: number }[];
+  collections: CollectionFacet[];
+  knowledgeCounts?: KnowledgeCounts;
+  learningUiEnabled?: boolean;
   onChange: (patch: Partial<BookmarkFilters>) => void;
   onToggleTopic: (topic: string) => void;
   onReset: () => void;
+  onCollectionsChanged?: () => void;
 }
 
 const CONTENT_TABS: { id: ContentTypeFilter; label: string; icon: typeof Layers }[] = [
@@ -41,11 +60,19 @@ const CONTENT_TABS: { id: ContentTypeFilter; label: string; icon: typeof Layers 
   { id: "link", label: "外链", icon: Link2 },
 ];
 
+const READ_STATUS_LABELS: Record<ReadStatus, string> = {
+  unread: "未读",
+  reading: "在读",
+  read: "已读",
+  archived: "已归档",
+};
+
 const SYNTAX_EXAMPLES = [
   { query: "AI 工作流", desc: "空格分隔，同时包含两个词（AND）" },
   { query: "agent -广告", desc: "前缀 - 排除包含该词的结果" },
   { query: '"Loop Engineering"', desc: "双引号精确匹配完整短语" },
   { query: "domain:github.com", desc: "限定外链域名（如 github.com）" },
+  { query: "tag:待实践", desc: "按主题或自定义标签精确匹配" },
   { query: "author:dotey", desc: "在搜索框内直接限定作者" },
 ];
 
@@ -58,20 +85,31 @@ export function FilterBar({
   topicList,
   typeCounts,
   topicCounts,
+  customTags,
+  collections,
+  knowledgeCounts,
+  learningUiEnabled,
   onChange,
   onToggleTopic,
   onReset,
+  onCollectionsChanged,
 }: Props) {
   const [helpOpen, setHelpOpen] = useState(false);
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [creatingCol, setCreatingCol] = useState(false);
+  const [newColName, setNewColName] = useState("");
+  const [colBusy, setColBusy] = useState(false);
+  const [colError, setColError] = useState<string | null>(null);
   const helpRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  // Count secondary filters hidden in the collapsible mobile drawer
   const mobileSecondaryCount =
     (filters.author.trim() ? 1 : 0) +
     (filters.from || filters.to ? 1 : 0) +
     (filters.sort !== "bookmarked" ? 1 : 0) +
+    (filters.readStatus ? 1 : 0) +
+    (filters.customTag ? 1 : 0) +
+    (filters.collection ? 1 : 0) +
     filters.topics.length;
 
   useEffect(() => {
@@ -98,6 +136,57 @@ export function FilterBar({
     searchInputRef.current?.focus();
   };
 
+  const handleCreateCollection = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const name = newColName.trim();
+    if (!name || colBusy) return;
+    setColBusy(true);
+    setColError(null);
+    try {
+      const res = await fetch("/api/knowledge/collections", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setColError(data.message || "创建合集失败");
+      } else {
+        setNewColName("");
+        setCreatingCol(false);
+        onCollectionsChanged?.();
+      }
+    } catch {
+      setColError("网络错误，创建合集失败");
+    } finally {
+      setColBusy(false);
+    }
+  };
+
+  const handleDeleteCollection = async (col: CollectionFacet) => {
+    if (colBusy) return;
+    const confirmed = window.confirm(
+      `确认删除合集「${col.name}」吗？（不会删除里面的书签，仅解除合集关联）`
+    );
+    if (!confirmed) return;
+    setColBusy(true);
+    try {
+      const res = await fetch(`/api/knowledge/collections/${encodeURIComponent(col.id)}`, {
+        method: "DELETE",
+      });
+      if (res.ok) {
+        if (filters.collection === col.id) {
+          onChange({ collection: "" });
+        }
+        onCollectionsChanged?.();
+      }
+    } finally {
+      setColBusy(false);
+    }
+  };
+
+  const activeCollection = collections.find((c) => c.id === filters.collection);
+
   return (
     <section
       aria-label="书签搜索与筛选"
@@ -108,7 +197,6 @@ export function FilterBar({
         {/* Row 1: Search (+ Mobile filter toggle on <sm; + Author & Sort inline on sm+) */}
         <div className="flex flex-col sm:flex-row gap-2 sm:gap-2.5 items-stretch sm:items-center">
           <div className="flex items-center gap-2 flex-1 min-w-0">
-            {/* Command Search Input (16px font on mobile prevents iOS Safari auto-zoom) */}
             <div className="relative flex-1 min-w-0">
               <div className="h-11 sm:h-10 rounded-xl border border-slate-200 bg-slate-50/70 focus-within:bg-white focus-within:border-blue-500 focus-within:ring-2 focus-within:ring-blue-500/20 px-3 flex items-center gap-2 transition-colors duration-150">
                 {loading && filters.q ? (
@@ -122,7 +210,7 @@ export function FilterBar({
                   type="search"
                   enterKeyHint="search"
                   aria-label="搜索书签"
-                  placeholder="搜索书签、长文、外链…"
+                  placeholder="搜索书签、笔记、引用、长文、外链…"
                   value={filters.q}
                   onChange={(e) => onChange({ q: e.target.value })}
                   onKeyDown={(e) => {
@@ -155,7 +243,6 @@ export function FilterBar({
                   </kbd>
                 )}
 
-                {/* Search syntax help button */}
                 <div ref={helpRef} className="relative flex items-center">
                   <button
                     type="button"
@@ -197,7 +284,6 @@ export function FilterBar({
               </div>
             </div>
 
-            {/* Mobile-only collapsible filters trigger (keeps first screen clean!) */}
             <button
               type="button"
               onClick={() => setMobileFiltersOpen((o) => !o)}
@@ -219,7 +305,6 @@ export function FilterBar({
             </button>
           </div>
 
-          {/* Desktop inline Author + Sort; Mobile shows inside collapsible panel */}
           <div className={`${mobileFiltersOpen ? "grid grid-cols-1 gap-2" : "hidden"} sm:contents`}>
             <AuthorCombobox
               value={filters.author}
@@ -234,7 +319,7 @@ export function FilterBar({
           </div>
         </div>
 
-        {/* Row 2: Horizontally swipeable Content Type Tabs + Date Range Picker */}
+        {/* Row 2: Content Type Tabs + Date Range Picker */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-0.5">
           <div
             role="tablist"
@@ -285,12 +370,214 @@ export function FilterBar({
           </div>
         </div>
 
-        {/* Row 3: Topic Pills (collapsible on mobile, always visible on desktop) */}
+        {/* Row 2.5: Personal Knowledge Quick Filters (Starred / Has Note / Learning Backlinks / Read Status) */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+          <button
+            type="button"
+            aria-pressed={filters.starred}
+            onClick={() => onChange({ starred: !filters.starred })}
+            className={`h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 border cursor-pointer transition-colors ${
+              filters.starred
+                ? "bg-amber-500 border-amber-500 text-white shadow-xs"
+                : "bg-amber-50/60 border-amber-200/80 text-amber-800 hover:bg-amber-100/70"
+            }`}
+          >
+            <Star size={12} className={filters.starred ? "fill-white" : "fill-amber-400 text-amber-500"} />
+            <span>星标</span>
+            <span className={`tabular-nums text-[11px] ${filters.starred ? "text-amber-100" : "text-amber-600/80"}`}>
+              {knowledgeCounts?.starred ?? 0}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={filters.hasNote}
+            onClick={() => onChange({ hasNote: !filters.hasNote })}
+            className={`h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 border cursor-pointer transition-colors ${
+              filters.hasNote
+                ? "bg-emerald-600 border-emerald-600 text-white shadow-xs"
+                : "bg-emerald-50/60 border-emerald-200/80 text-emerald-800 hover:bg-emerald-100/70"
+            }`}
+          >
+            <StickyNote size={12} />
+            <span>有笔记</span>
+            <span className={`tabular-nums text-[11px] ${filters.hasNote ? "text-emerald-100" : "text-emerald-600/80"}`}>
+              {knowledgeCounts?.withNote ?? 0}
+            </span>
+          </button>
+
+          {learningUiEnabled && (
+            <button
+              type="button"
+              aria-pressed={filters.hasLearning}
+              onClick={() => onChange({ hasLearning: !filters.hasLearning })}
+              className={`h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 border cursor-pointer transition-colors ${
+                filters.hasLearning
+                  ? "bg-violet-600 border-violet-600 text-white shadow-xs"
+                  : "bg-violet-50/60 border-violet-200/80 text-violet-800 hover:bg-violet-100/70"
+              }`}
+            >
+              <Brain size={12} />
+              <span>有关联决策</span>
+              <span className={`tabular-nums text-[11px] ${filters.hasLearning ? "text-violet-100" : "text-violet-600/80"}`}>
+                {knowledgeCounts?.withLearning ?? 0}
+              </span>
+            </button>
+          )}
+
+          <select
+            aria-label="按阅读状态筛选"
+            value={filters.readStatus}
+            onChange={(e) => onChange({ readStatus: e.target.value as "" | ReadStatus })}
+            className={`h-7 px-2 rounded-full text-xs font-medium border outline-none cursor-pointer transition-colors ml-auto ${
+              filters.readStatus
+                ? "bg-blue-50 border-blue-300 text-blue-700"
+                : "bg-slate-50 border-slate-200/90 text-slate-600 hover:border-slate-300"
+            }`}
+          >
+            <option value="">阅读状态: 全部</option>
+            <option value="unread">未读 ({knowledgeCounts?.unread ?? 0})</option>
+            <option value="reading">在读 ({knowledgeCounts?.reading ?? 0})</option>
+            <option value="read">已读 ({knowledgeCounts?.read ?? 0})</option>
+            <option value="archived">已归档 ({knowledgeCounts?.archived ?? 0})</option>
+          </select>
+        </div>
+
+        {/* Row 2.8: Collections Bar (with inline create + delete active) */}
+        <div
+          className={`${
+            mobileFiltersOpen ? "flex" : "hidden"
+          } sm:flex items-start gap-2 pt-2 border-t border-slate-100`}
+        >
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 h-7 shrink-0">
+            <Folder size={13} className="text-slate-400" />
+            合集
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5 flex-1 min-w-0">
+            {collections.map((col) => {
+              const active = filters.collection === col.id;
+              return (
+                <span key={col.id} className="inline-flex items-center">
+                  <button
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onChange({ collection: active ? "" : col.id })}
+                    className={`h-7 px-2.5 text-xs font-medium inline-flex items-center gap-1.5 border cursor-pointer transition-colors ${
+                      active
+                        ? "rounded-l-full bg-indigo-600 border-indigo-600 text-white shadow-xs"
+                        : "rounded-full bg-indigo-50/50 border-indigo-200/70 text-indigo-800 hover:bg-indigo-100/60"
+                    }`}
+                  >
+                    <span className="truncate max-w-[140px]">{col.name}</span>
+                    <span className={`tabular-nums text-[11px] ${active ? "text-indigo-100" : "text-indigo-500"}`}>
+                      {col.count}
+                    </span>
+                  </button>
+                  {active && (
+                    <button
+                      type="button"
+                      title={`删除合集「${col.name}」`}
+                      aria-label={`删除合集 ${col.name}`}
+                      onClick={() => handleDeleteCollection(col)}
+                      className="h-7 px-1.5 rounded-r-full bg-indigo-700 border border-l-0 border-indigo-700 text-indigo-100 hover:text-white hover:bg-rose-600 hover:border-rose-600 cursor-pointer transition-colors"
+                    >
+                      <Trash2 size={11} />
+                    </button>
+                  )}
+                </span>
+              );
+            })}
+
+            {creatingCol ? (
+              <form onSubmit={handleCreateCollection} className="inline-flex items-center gap-1">
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={80}
+                  value={newColName}
+                  onChange={(e) => setNewColName(e.target.value)}
+                  placeholder="输入合集名称…"
+                  className="h-7 w-36 px-2 text-xs rounded-lg border border-indigo-300 bg-white outline-none focus:ring-2 focus:ring-indigo-500/20"
+                />
+                <button
+                  type="submit"
+                  disabled={colBusy || !newColName.trim()}
+                  className="h-7 px-2 rounded-lg bg-indigo-600 text-white text-xs font-medium hover:bg-indigo-700 disabled:opacity-40 cursor-pointer inline-flex items-center gap-1"
+                >
+                  <Check size={12} /> 建好
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingCol(false);
+                    setNewColName("");
+                    setColError(null);
+                  }}
+                  className="h-7 px-1.5 rounded-lg text-slate-500 hover:bg-slate-100 cursor-pointer"
+                >
+                  <X size={12} />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingCol(true);
+                  setColError(null);
+                }}
+                className="h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1 border border-dashed border-slate-300 text-slate-500 hover:border-indigo-400 hover:text-indigo-700 hover:bg-indigo-50/40 cursor-pointer transition-colors"
+              >
+                <FolderPlus size={12} />
+                <span>新建合集</span>
+              </button>
+            )}
+            {colError && <span className="text-[11px] text-rose-600">{colError}</span>}
+          </div>
+        </div>
+
+        {/* Custom Tags Row (only shown when user has created custom tags) */}
+        {customTags.length > 0 && (
+          <div
+            className={`${
+              mobileFiltersOpen ? "flex" : "hidden"
+            } sm:flex items-start gap-2 pt-2 border-t border-slate-100`}
+          >
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 h-7 shrink-0">
+              <Hash size={13} className="text-slate-400" />
+              标签
+            </span>
+            <div className="flex flex-wrap gap-1.5">
+              {customTags.map(({ tag, count }) => {
+                const active = filters.customTag.toLowerCase() === tag.toLowerCase();
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onChange({ customTag: active ? "" : tag })}
+                    className={`h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1 border cursor-pointer transition-colors ${
+                      active
+                        ? "bg-teal-600 border-teal-600 text-white shadow-xs"
+                        : "bg-teal-50/60 border-teal-200/80 text-teal-800 hover:bg-teal-100/70"
+                    }`}
+                  >
+                    <span>#{tag}</span>
+                    <span className={`tabular-nums text-[11px] ${active ? "text-teal-100" : "text-teal-600/80"}`}>
+                      {count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Row 3: Auto Topic Pills */}
         {topicList.length > 0 && (
           <div
             className={`${
               mobileFiltersOpen ? "flex" : "hidden"
-            } sm:flex items-start gap-2 pt-2.5 border-t border-slate-100`}
+            } sm:flex items-start gap-2 pt-2 border-t border-slate-100`}
           >
             <span
               className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 h-7 shrink-0"
@@ -339,6 +626,104 @@ export function FilterBar({
           <span className="text-slate-600 font-medium tabular-nums mr-1">
             匹配 {total} 条
           </span>
+
+          {filters.tweetId && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-50 border border-violet-200 text-violet-700">
+              定位推文: {filters.tweetId}
+              <button
+                type="button"
+                aria-label="移除推文定位"
+                onClick={() => onChange({ tweetId: "" })}
+                className="hover:text-violet-900 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
+
+          {filters.starred && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800">
+              ⭐ 星标精选
+              <button
+                type="button"
+                aria-label="取消星标筛选"
+                onClick={() => onChange({ starred: false })}
+                className="hover:text-amber-950 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
+
+          {filters.hasNote && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800">
+              📝 有笔记
+              <button
+                type="button"
+                aria-label="取消笔记筛选"
+                onClick={() => onChange({ hasNote: false })}
+                className="hover:text-emerald-950 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
+
+          {filters.hasLearning && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-violet-50 border border-violet-200 text-violet-800">
+              🧠 有关联决策
+              <button
+                type="button"
+                aria-label="取消关联决策筛选"
+                onClick={() => onChange({ hasLearning: false })}
+                className="hover:text-violet-950 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
+
+          {filters.readStatus && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-700">
+              状态: {READ_STATUS_LABELS[filters.readStatus]}
+              <button
+                type="button"
+                aria-label="取消阅读状态筛选"
+                onClick={() => onChange({ readStatus: "" })}
+                className="hover:text-blue-900 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
+
+          {activeCollection && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700">
+              合集: {activeCollection.name}
+              <button
+                type="button"
+                aria-label="取消合集筛选"
+                onClick={() => onChange({ collection: "" })}
+                className="hover:text-indigo-900 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
+
+          {filters.customTag && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-teal-800">
+              标签: #{filters.customTag}
+              <button
+                type="button"
+                aria-label="取消自定义标签筛选"
+                onClick={() => onChange({ customTag: "" })}
+                className="hover:text-teal-950 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
 
           {filters.q.trim() && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-700">

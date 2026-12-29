@@ -15,13 +15,17 @@ export interface ParsedQuery {
 export interface SearchableRecord {
   bm: BookmarkSummary;
   textLower: string;
+  quotedLower: string;
   authorLower: string;
   bioLower: string;
   linksLower: string;
   domainLower: string;
   topicsLower: string[];
+  customTagsLower: string[];
+  noteLower: string;
   articleTitleLower: string;
   articleContentLower: string;
+  webpageLower: string;
   previewTextLower: string;
   ocrTextLower: string;
 }
@@ -96,8 +100,6 @@ export function matchesContentType(bm: BookmarkSummary, type: ContentTypeFilter)
 }
 
 export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult {
-  // Only report fields that explain non-obvious matches (e.g. article/preview/ocr,
-  // or fallback fields when a term did NOT appear in tweet text).
   const explainedFields = new Set<MatchField>();
   let score = 0;
 
@@ -128,14 +130,19 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
   }
 
   for (const t of pq.tags) {
-    if (!rec.topicsLower.some((tp) => tp.includes(t))) {
+    const hitCustom = rec.customTagsLower.some((ct) => ct.includes(t));
+    const hitTopic = rec.topicsLower.some((tp) => tp.includes(t));
+    if (!hitCustom && !hitTopic) {
       return { matched: false, score: 0, matchedFields: [] };
     }
-    explainedFields.add("topic");
-    score += 3;
+    explainedFields.add(hitCustom ? "customTag" : "topic");
+    score += hitCustom ? 6 : 3;
   }
   for (const t of pq.excludedTags) {
-    if (rec.topicsLower.some((tp) => tp.includes(t))) {
+    if (
+      rec.topicsLower.some((tp) => tp.includes(t)) ||
+      rec.customTagsLower.some((ct) => ct.includes(t))
+    ) {
       return { matched: false, score: 0, matchedFields: [] };
     }
   }
@@ -143,8 +150,12 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
   for (const ex of pq.excludedTerms) {
     if (
       rec.textLower.includes(ex) ||
+      rec.quotedLower.includes(ex) ||
+      rec.noteLower.includes(ex) ||
+      rec.customTagsLower.some((ct) => ct.includes(ex)) ||
       rec.articleTitleLower.includes(ex) ||
       rec.articleContentLower.includes(ex) ||
+      rec.webpageLower.includes(ex) ||
       rec.previewTextLower.includes(ex) ||
       rec.ocrTextLower.includes(ex) ||
       rec.authorLower.includes(ex) ||
@@ -156,10 +167,29 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
 
   for (const term of pq.positiveTerms) {
     let hit = false;
+
+    if (rec.noteLower.includes(term)) {
+      hit = true;
+      explainedFields.add("note");
+      score += 9;
+    }
+
+    if (rec.customTagsLower.some((ct) => ct.includes(term))) {
+      hit = true;
+      explainedFields.add("customTag");
+      score += 9;
+    }
+
     const hitText = rec.textLower.includes(term);
     if (hitText) {
       hit = true;
       score += 6;
+    }
+
+    if (rec.quotedLower.includes(term)) {
+      hit = true;
+      explainedFields.add("quoted");
+      score += 5;
     }
 
     const hitArticleTitle = rec.articleTitleLower.includes(term);
@@ -168,6 +198,12 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
       hit = true;
       explainedFields.add("article");
       score += hitArticleTitle ? 7 : 4;
+    }
+
+    if (rec.webpageLower.includes(term)) {
+      hit = true;
+      explainedFields.add("webpage");
+      score += 4;
     }
 
     if (rec.previewTextLower.includes(term)) {
@@ -182,8 +218,6 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
       score += 4;
     }
 
-    // Secondary metadata fields (author / link): contribute to matching and score,
-    // and only surface in the match-source badge when the term didn't already hit visible text.
     if (rec.authorLower.includes(term)) {
       hit = true;
       if (!hitText) explainedFields.add("author");
@@ -202,7 +236,9 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
 
   if (pq.positiveTerms.length >= 2) {
     const phrase = pq.positiveTerms.join(" ");
-    if (rec.textLower.includes(phrase) || rec.articleTitleLower.includes(phrase)) {
+    if (rec.noteLower.includes(phrase)) {
+      score += 7;
+    } else if (rec.textLower.includes(phrase) || rec.articleTitleLower.includes(phrase)) {
       score += 5;
     }
   }

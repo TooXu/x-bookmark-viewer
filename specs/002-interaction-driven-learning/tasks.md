@@ -42,7 +42,7 @@
 ## D · 个人偏好与检索改进 P1
 
 - [ ] **T017** [FR-010] 保存显式授权的偏好和来源关联，验证范围、回链计数和恢复。V12
-- [ ] **T018** [FR-010、FR-012] 扩展概览与浏览，交付本机知识演化页面、来源卡片及撤销入口，检查远端不可见。V12
+- [x] **T018** [FR-010、FR-012] 实现默认关闭的 opt-in 知识演化接口（`server/routes/learning.ts`，需 `X_LEARNING_MODE=1` 且 `X_LEARNING_UI_ENABLED=1`，禁跨域、禁缓存、POST 传参）与前端「知识决策」演化页（`KnowledgePanel.tsx`）、原推回链卡片（`BookmarkKnowledgePanel.tsx`）及安全撤销入口，通过 `scripts/test-direction-a.mjs` 验收。V12
 - [x] **T019** [FR-011] 实现 `query_aliases`（`synonym` 一跳扩展 / `related`、`remedy` 提示，ASCII 严格词边界匹配）与严格 `(scope, intent)` 隔离的 `retrieval_feedback`（禁止同一用户信号跨请求重复计权，最终排序单次加权默认保守上限 `±5%`，真实语料待 B.2 评测），支持独立关闭与原子撤销，通过 `scripts/test-direction-b.mjs` 与 `scripts/eval-retrieval.ts` 验收。V13
 
 ## E · 回顾与治理 P2

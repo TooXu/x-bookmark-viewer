@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, lazy, Suspense } from "react";
-import { Bookmark, BarChart3, SearchX, RotateCcw } from "lucide-react";
+import { Bookmark, BarChart3, Brain, SearchX, RotateCcw } from "lucide-react";
 import { FilterBar } from "./components/FilterBar";
 import { BookmarkCard } from "./components/BookmarkCard";
 import { Pagination } from "./components/Pagination";
@@ -10,8 +10,11 @@ import { useBookmarks, useFacets, useStats } from "./hooks/useBookmarks";
 const StatsPanel = lazy(() =>
   import("./components/StatsPanel").then((m) => ({ default: m.StatsPanel }))
 );
+const KnowledgePanel = lazy(() =>
+  import("./components/KnowledgePanel").then((m) => ({ default: m.KnowledgePanel }))
+);
 
-type View = "feed" | "stats";
+type View = "feed" | "knowledge" | "stats";
 
 const QUICK_SUGGESTIONS = [
   { label: "AI 工作流", q: "AI 工作流" },
@@ -39,15 +42,32 @@ export default function App() {
     resetFilters,
     setPage,
     refresh: refreshBookmarks,
+    patchBookmarkItem,
   } = useBookmarks();
   const { facets, refresh: refreshFacets } = useFacets();
   const { stats, loading: statsLoading, refresh: refreshStats } = useStats();
+
+  const learningUiEnabled = Boolean(facets?.learningUiEnabled);
 
   const handleSyncComplete = useCallback(() => {
     refreshBookmarks();
     refreshFacets();
     refreshStats();
   }, [refreshBookmarks, refreshFacets, refreshStats]);
+
+  const handleKnowledgeMutated = useCallback(() => {
+    refreshFacets();
+  }, [refreshFacets]);
+
+  const handleJumpToBookmark = useCallback(
+    (tweetId: string) => {
+      resetFilters();
+      updateFilters({ tweetId });
+      setView("feed");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    },
+    [resetFilters, updateFilters]
+  );
 
   const onImageClick = useCallback((url: string) => setOverlayUrl(url), []);
   const onCloseOverlay = useCallback(() => setOverlayUrl(null), []);
@@ -70,10 +90,10 @@ export default function App() {
         document.getElementById("bookmark-search-input")?.focus();
         return;
       }
-      if (e.key === "ArrowLeft" && !inInput && !overlayUrl && page > 1) {
+      if (e.key === "ArrowLeft" && !inInput && !overlayUrl && view === "feed" && page > 1) {
         setPage(page - 1);
       }
-      if (e.key === "ArrowRight" && !inInput && !overlayUrl && page < totalPages) {
+      if (e.key === "ArrowRight" && !inInput && !overlayUrl && view === "feed" && page < totalPages) {
         setPage(page + 1);
       }
     };
@@ -117,6 +137,19 @@ export default function App() {
               >
                 <Bookmark size={13} className="shrink-0" /> 书签流
               </button>
+              {learningUiEnabled && (
+                <button
+                  type="button"
+                  onClick={() => setView("knowledge")}
+                  className={`h-8 flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-violet-500/30 ${
+                    view === "knowledge"
+                      ? "bg-white text-violet-700 shadow-xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  }`}
+                >
+                  <Brain size={13} className="shrink-0" /> 知识决策
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setView("stats")}
@@ -144,9 +177,17 @@ export default function App() {
           topicList={topicList}
           typeCounts={typeCounts}
           topicCounts={topicCounts}
+          customTags={facets?.customTags || []}
+          collections={facets?.collections || []}
+          knowledgeCounts={facets?.knowledgeCounts}
+          learningUiEnabled={learningUiEnabled}
           onChange={updateFilters}
           onToggleTopic={toggleTopic}
           onReset={resetFilters}
+          onCollectionsChanged={() => {
+            refreshFacets();
+            refreshBookmarks();
+          }}
         />
       )}
 
@@ -167,7 +208,7 @@ export default function App() {
                   没有找到匹配的书签
                 </h3>
                 <p className="text-sm text-slate-500 mb-4">
-                  可以放宽时间范围、取消部分主题标签，或尝试更简短的关键词
+                  可以放宽时间范围、取消部分主题或知识筛选条件，或尝试更简短的关键词
                 </p>
                 {isFiltered && (
                   <button
@@ -208,7 +249,15 @@ export default function App() {
                     sort={filters.sort}
                     highlightTerms={highlightTerms}
                     activeTopics={filters.topics}
+                    allCollections={facets?.collections || []}
+                    allCustomTags={facets?.customTags || []}
+                    learningUiEnabled={learningUiEnabled}
                     onTopicClick={toggleTopic}
+                    onCustomTagClick={(tag) => updateFilters({ customTag: tag })}
+                    onCollectionClick={(colId) => updateFilters({ collection: colId })}
+                    onOpenLearningTab={() => setView("knowledge")}
+                    onPatched={patchBookmarkItem}
+                    onKnowledgeMutated={handleKnowledgeMutated}
                     onImageClick={onImageClick}
                   />
                 ))}
@@ -216,6 +265,22 @@ export default function App() {
             )}
             <Pagination page={page} totalPages={totalPages} onPage={setPage} />
           </>
+        ) : view === "knowledge" && learningUiEnabled ? (
+          <Suspense
+            fallback={
+              <div className="flex justify-center py-20">
+                <div className="w-7 h-7 border-2 border-slate-200 border-t-violet-600 rounded-full animate-spin" />
+              </div>
+            }
+          >
+            <KnowledgePanel
+              onJumpToBookmark={handleJumpToBookmark}
+              onKnowledgeChanged={() => {
+                refreshBookmarks();
+                refreshFacets();
+              }}
+            />
+          </Suspense>
         ) : (
           <>
             {statsLoading ? (

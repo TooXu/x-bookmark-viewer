@@ -1,26 +1,44 @@
 import { Router, Request, Response } from "express";
+import {
+  isLearningEnabled,
+  isLearningUiEnabled,
+  listCollections,
+} from "../lib/knowledge-store";
 import { loadBookmarks, loadSearchableBookmarks } from "../lib/loader";
 import { matchRecord, matchesContentType, parseQuery, SearchableRecord } from "../lib/search";
 import { ALL_TOPIC_LABELS } from "../lib/topics";
-import { ContentTypeFilter, MatchField, SortMode } from "../lib/types";
+import { ContentTypeFilter, MatchField, ReadStatus, SortMode } from "../lib/types";
 
 const router = Router();
 
 const VALID_TYPES = new Set<ContentTypeFilter>(["all", "article", "image", "video", "link"]);
 const VALID_SORTS = new Set<SortMode>(["bookmarked", "posted", "likes", "bookmarks", "relevance"]);
+const VALID_READ_STATUSES = new Set<ReadStatus>(["unread", "reading", "read", "archived"]);
 
-// Facet metadata for autocomplete & quick filter dropdowns (authors, domains, topics, types)
+// Facet metadata for autocomplete & quick filter dropdowns (authors, domains, topics, types, knowledge facets)
 router.get("/facets", (_req: Request, res: Response) => {
   const bms = loadBookmarks();
+  const learningUiEnabled = isLearningEnabled() && isLearningUiEnabled();
   const authorMap = new Map<string, { handle: string; name: string; avatar: string; count: number }>();
   const domainMap = new Map<string, number>();
   const topicMap = new Map<string, number>();
+  const customTagMap = new Map<string, { tag: string; count: number }>();
   const typeCounts: Record<ContentTypeFilter, number> = {
     all: bms.length,
     article: 0,
     image: 0,
     video: 0,
     link: 0,
+  };
+  const knowledgeCounts = {
+    starred: 0,
+    withNote: 0,
+    unread: 0,
+    reading: 0,
+    read: 0,
+    archived: 0,
+    withArchivedWebpage: 0,
+    withLearning: 0,
   };
 
   for (const label of ALL_TOPIC_LABELS) topicMap.set(label, 0);
@@ -30,6 +48,21 @@ router.get("/facets", (_req: Request, res: Response) => {
     if (b.hasImage) typeCounts.image++;
     if (b.hasVideo) typeCounts.video++;
     if (b.hasExternalLink) typeCounts.link++;
+
+    if (b.starred) knowledgeCounts.starred++;
+    if (b.note?.trim()) knowledgeCounts.withNote++;
+    if (b.hasArchivedWebpage) knowledgeCounts.withArchivedWebpage++;
+    if (learningUiEnabled && (b.learningCount || 0) > 0) knowledgeCounts.withLearning++;
+
+    const rs: ReadStatus = b.readStatus || "unread";
+    knowledgeCounts[rs]++;
+
+    for (const ct of b.customTags || []) {
+      const k = ct.toLowerCase();
+      const cur = customTagMap.get(k);
+      if (cur) cur.count++;
+      else customTagMap.set(k, { tag: ct, count: 1 });
+    }
 
     const handleKey = b.authorHandle.toLowerCase();
     const existing = authorMap.get(handleKey);
@@ -56,12 +89,32 @@ router.get("/facets", (_req: Request, res: Response) => {
     .slice(0, 30)
     .map(([domain, count]) => ({ domain, count }));
   const topics = ALL_TOPIC_LABELS.map((label) => ({ label, count: topicMap.get(label) || 0 }));
+  const customTags = Array.from(customTagMap.values()).sort(
+    (a, b) => b.count - a.count || a.tag.localeCompare(b.tag)
+  );
+  const collections = listCollections().map((c) => ({
+    id: c.id,
+    name: c.name,
+    description: c.description,
+    count: c.count,
+  }));
 
-  res.json({ authors, domains, topics, typeCounts });
+  res.setHeader("Cache-Control", "no-store");
+  res.json({
+    authors,
+    domains,
+    topics,
+    typeCounts,
+    customTags,
+    collections,
+    knowledgeCounts,
+    learningUiEnabled,
+  });
 });
 
 router.get("/", (req: Request, res: Response) => {
   const records = loadSearchableBookmarks();
+  const learningUiEnabled = isLearningEnabled() && isLearningUiEnabled();
   const qRaw = ((req.query.q as string) || "").trim();
   const dateFrom = (req.query.from as string) || "";
   const dateTo = (req.query.to as string) || "";
@@ -72,6 +125,17 @@ router.get("/", (req: Request, res: Response) => {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+
+  // Direction A: Knowledge filters
+  const customTag = ((req.query.customTag as string) || "").trim().toLowerCase();
+  const collectionId = ((req.query.collection as string) || "").trim();
+  const starredOnly = req.query.starred === "1" || req.query.starred === "true";
+  const hasNoteOnly = req.query.hasNote === "1" || req.query.hasNote === "true";
+  const hasLearningOnly =
+    learningUiEnabled && (req.query.hasLearning === "1" || req.query.hasLearning === "true");
+  const rawReadStatus = ((req.query.readStatus as string) || "").trim() as ReadStatus;
+  const readStatusFilter: ReadStatus | "" = VALID_READ_STATUSES.has(rawReadStatus) ? rawReadStatus : "";
+  const tweetIdFilter = ((req.query.tweetId as string) || "").trim();
 
   const rawSort = ((req.query.sort as string) || "bookmarked") as SortMode;
   const sort: SortMode = VALID_SORTS.has(rawSort) ? rawSort : "bookmarked";
@@ -90,12 +154,19 @@ router.get("/", (req: Request, res: Response) => {
   const pq = parseQuery(qRaw);
   const hasQuery = Boolean(qRaw);
 
-  // Stage 1: apply query, author, date filters first (before type & topic) so we can compute
-  // contextual facet counts for type tabs & topic pills.
+  // Stage 1: apply query, author, date, and personal knowledge filters first
   const baseMatches: { rec: SearchableRecord; score: number; matchedFields: MatchField[] }[] = [];
 
   for (const rec of records) {
     const b = rec.bm;
+    if (tweetIdFilter && b.id !== tweetIdFilter) continue;
+    if (starredOnly && !b.starred) continue;
+    if (hasNoteOnly && !b.note?.trim()) continue;
+    if (hasLearningOnly && !(b.learningCount && b.learningCount > 0)) continue;
+    if (readStatusFilter && (b.readStatus || "unread") !== readStatusFilter) continue;
+    if (customTag && !rec.customTagsLower.includes(customTag)) continue;
+    if (collectionId && !(b.collections || []).some((c) => c.id === collectionId)) continue;
+
     if (dateFrom || dateTo) {
       const d = dateField === "posted" ? b.postedDate : b.bookmarkedDate;
       if (dateFrom && d < dateFrom) continue;
@@ -140,7 +211,6 @@ router.get("/", (req: Request, res: Response) => {
   const topicCounts: Record<string, number> = {};
   for (const label of ALL_TOPIC_LABELS) topicCounts[label] = 0;
 
-  // Apply topic filter (intersection AND: selecting multiple topics narrows results)
   const finalMatches =
     rawTopics.length === 0
       ? afterType
@@ -179,7 +249,6 @@ router.get("/", (req: Request, res: Response) => {
         b.rec.bm.bookmarkedAt.localeCompare(a.rec.bm.bookmarkedAt)
     );
   }
-  // For "bookmarked", records are already pre-sorted by bookmarkedAt descending.
 
   const total = sorted.length;
   const totalPages = Math.max(1, Math.ceil(total / limit));
@@ -189,6 +258,7 @@ router.get("/", (req: Request, res: Response) => {
     matchedFields.length > 0 ? { ...rec.bm, matchedFields } : rec.bm
   );
 
+  res.setHeader("Cache-Control", "no-store");
   res.json({
     items,
     total,

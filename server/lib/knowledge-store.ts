@@ -4,7 +4,7 @@ import os from "os";
 import path from "path";
 import { DatabaseSync } from "node:sqlite";
 
-const LATEST_SCHEMA_VERSION = 3;
+const LATEST_SCHEMA_VERSION = 4;
 const DEFAULT_RETENTION_DAYS = 30;
 const ID_RE = /^[A-Za-z0-9_-]{1,96}$/;
 const PROJECT_SCOPE_RE = /^project:[A-Za-z0-9_-]{1,80}$/;
@@ -286,6 +286,11 @@ function charLen(s: string): number {
 
 export function isLearningEnabled(): boolean {
   const v = (process.env.X_LEARNING_MODE || "").trim().toLowerCase();
+  return v === "1" || v === "true" || v === "on";
+}
+
+export function isLearningUiEnabled(): boolean {
+  const v = (process.env.X_LEARNING_UI_ENABLED || "").trim().toLowerCase();
   return v === "1" || v === "true" || v === "on";
 }
 
@@ -631,6 +636,87 @@ function runMigrations(db: DatabaseSync): void {
       db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
         3,
         "003_direction_b_retrieval",
+        nowIso()
+      );
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  if (currentVersion < 4) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bookmark_annotations (
+          tweet_id TEXT PRIMARY KEY,
+          note_md TEXT NOT NULL DEFAULT '',
+          summary TEXT NOT NULL DEFAULT '',
+          starred INTEGER NOT NULL DEFAULT 0,
+          read_status TEXT NOT NULL DEFAULT 'unread',
+          source TEXT NOT NULL DEFAULT 'web',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_annotations_updated
+          ON bookmark_annotations (updated_at);
+        CREATE INDEX IF NOT EXISTS idx_annotations_starred
+          ON bookmark_annotations (starred, deleted_at);
+
+        CREATE TABLE IF NOT EXISTS note_revisions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          tweet_id TEXT NOT NULL,
+          previous_note_md TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_note_rev_tweet
+          ON note_revisions (tweet_id, created_at DESC);
+
+        CREATE TABLE IF NOT EXISTS bookmark_tags (
+          tweet_id TEXT NOT NULL,
+          tag TEXT NOT NULL COLLATE NOCASE,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT NULL,
+          PRIMARY KEY (tweet_id, tag)
+        );
+        CREATE INDEX IF NOT EXISTS idx_tags_tag
+          ON bookmark_tags (tag, deleted_at);
+
+        CREATE TABLE IF NOT EXISTS collections (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          description TEXT NOT NULL DEFAULT '',
+          position INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_collections_pos
+          ON collections (deleted_at, position, updated_at);
+
+        CREATE TABLE IF NOT EXISTS collection_items (
+          collection_id TEXT NOT NULL REFERENCES collections(id),
+          tweet_id TEXT NOT NULL,
+          position INTEGER NOT NULL DEFAULT 0,
+          added_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT NULL,
+          PRIMARY KEY (collection_id, tweet_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_collection_items_tweet
+          ON collection_items (tweet_id, deleted_at);
+      `);
+      db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
+        4,
+        "004_phase2_annotations_collections",
         nowIso()
       );
       db.exec("COMMIT");
@@ -3410,5 +3496,914 @@ export function getEmbeddingStats(): {
       .all() as { model: string; dims: number; count: number }[];
     const totalVectors = models.reduce((acc, m) => acc + m.count, 0);
     return { totalChunks, totalVectors, models };
+  });
+}
+
+// ============================================================================
+// Direction A (001 Phase 2): Bookmark Annotations, Custom Tags & Collections
+// ============================================================================
+
+export type ReadStatus = "unread" | "reading" | "read" | "archived";
+const VALID_READ_STATUSES = new Set<ReadStatus>(["unread", "reading", "read", "archived"]);
+const MAX_NOTE_CHARS = 50_000;
+const MAX_SUMMARY_CHARS = 500;
+const MAX_TAG_CHARS = 40;
+const MAX_TAGS_PER_BOOKMARK = 20;
+
+export interface BookmarkAnnotationRecord {
+  tweetId: string;
+  noteMd: string;
+  summary: string;
+  starred: boolean;
+  readStatus: ReadStatus;
+  source: "web" | "mcp" | "cli";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface NoteRevisionRecord {
+  id: number;
+  tweetId: string;
+  previousNoteMd: string;
+  reason: string;
+  createdAt: string;
+}
+
+export interface CollectionRecord {
+  id: string;
+  name: string;
+  description: string;
+  position: number;
+  count: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface BookmarkKnowledgeOverlay {
+  readVersion: number;
+  annotations: Map<string, BookmarkAnnotationRecord>;
+  tagsByTweet: Map<string, string[]>;
+  collections: CollectionRecord[];
+  collectionsByTweet: Map<string, { id: string; name: string }[]>;
+}
+
+export function loadBookmarkKnowledgeOverlay(): BookmarkKnowledgeOverlay {
+  const empty: BookmarkKnowledgeOverlay = {
+    readVersion: 0,
+    annotations: new Map(),
+    tagsByTweet: new Map(),
+    collections: [],
+    collectionsByTweet: new Map(),
+  };
+
+  return withExistingKnowledgeDbReadOnly(empty, (db) => {
+    const rvRow = db.prepare("SELECT value FROM knowledge_meta WHERE key = 'read_version'").get() as
+      | { value: string }
+      | undefined;
+    const readVersion = Number.parseInt(rvRow?.value || "1", 10) || 1;
+
+    const annotations = new Map<string, BookmarkAnnotationRecord>();
+    const tagsByTweet = new Map<string, string[]>();
+    const collections: CollectionRecord[] = [];
+    const collectionsByTweet = new Map<string, { id: string; name: string }[]>();
+
+    // Gracefully handle DBs at schema <4 without forcing migration in read-only path
+    const hasAnnotationsTable = Boolean(
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bookmark_annotations'")
+        .get()
+    );
+    if (!hasAnnotationsTable) {
+      return { readVersion, annotations, tagsByTweet, collections, collectionsByTweet };
+    }
+
+    const annRows = db
+      .prepare(
+        `SELECT tweet_id, note_md, summary, starred, read_status, source, created_at, updated_at
+         FROM bookmark_annotations
+         WHERE deleted_at IS NULL`
+      )
+      .all() as {
+      tweet_id: string;
+      note_md: string;
+      summary: string;
+      starred: number;
+      read_status: string;
+      source: string;
+      created_at: string;
+      updated_at: string;
+    }[];
+
+    for (const r of annRows) {
+      const rs = VALID_READ_STATUSES.has(r.read_status as ReadStatus)
+        ? (r.read_status as ReadStatus)
+        : "unread";
+      const src = r.source === "mcp" || r.source === "cli" ? r.source : "web";
+      annotations.set(r.tweet_id, {
+        tweetId: r.tweet_id,
+        noteMd: r.note_md || "",
+        summary: r.summary || "",
+        starred: r.starred === 1,
+        readStatus: rs,
+        source: src,
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+      });
+    }
+
+    const tagRows = db
+      .prepare(
+        `SELECT tweet_id, tag
+         FROM bookmark_tags
+         WHERE deleted_at IS NULL
+         ORDER BY created_at ASC, tag ASC`
+      )
+      .all() as { tweet_id: string; tag: string }[];
+
+    for (const r of tagRows) {
+      const arr = tagsByTweet.get(r.tweet_id);
+      if (arr) arr.push(r.tag);
+      else tagsByTweet.set(r.tweet_id, [r.tag]);
+    }
+
+    const colRows = db
+      .prepare(
+        `SELECT c.id, c.name, c.description, c.position, c.created_at, c.updated_at,
+                (SELECT COUNT(*) FROM collection_items ci WHERE ci.collection_id = c.id AND ci.deleted_at IS NULL) AS item_count
+         FROM collections c
+         WHERE c.deleted_at IS NULL
+         ORDER BY c.position ASC, c.created_at ASC`
+      )
+      .all() as {
+      id: string;
+      name: string;
+      description: string;
+      position: number;
+      created_at: string;
+      updated_at: string;
+      item_count: number;
+    }[];
+
+    const colNameById = new Map<string, string>();
+    for (const c of colRows) {
+      colNameById.set(c.id, c.name);
+      collections.push({
+        id: c.id,
+        name: c.name,
+        description: c.description || "",
+        position: c.position || 0,
+        count: Number(c.item_count || 0),
+        createdAt: c.created_at,
+        updatedAt: c.updated_at,
+      });
+    }
+
+    const itemRows = db
+      .prepare(
+        `SELECT ci.collection_id, ci.tweet_id
+         FROM collection_items ci
+         JOIN collections c ON c.id = ci.collection_id
+         WHERE ci.deleted_at IS NULL AND c.deleted_at IS NULL
+         ORDER BY c.position ASC, ci.added_at ASC`
+      )
+      .all() as { collection_id: string; tweet_id: string }[];
+
+    for (const it of itemRows) {
+      const name = colNameById.get(it.collection_id);
+      if (!name) continue;
+      const arr = collectionsByTweet.get(it.tweet_id);
+      const ref = { id: it.collection_id, name };
+      if (arr) arr.push(ref);
+      else collectionsByTweet.set(it.tweet_id, [ref]);
+    }
+
+    return { readVersion, annotations, tagsByTweet, collections, collectionsByTweet };
+  });
+}
+
+export function upsertBookmarkAnnotation(
+  tweetId: string,
+  patch: {
+    noteMd?: string;
+    summary?: string;
+    starred?: boolean;
+    readStatus?: ReadStatus;
+    source?: "web" | "mcp" | "cli";
+    revisionReason?: "edit" | "sync_conflict" | "mcp_overwrite";
+  }
+): BookmarkAnnotationRecord {
+  const cleanId = tweetId.trim();
+  if (!cleanId) {
+    throw new StoreError("INVALID_INPUT", "tweetId 不能为空");
+  }
+  if (patch.noteMd !== undefined && charLen(patch.noteMd) > MAX_NOTE_CHARS) {
+    throw new StoreError("INVALID_INPUT", `个人笔记不能超过 ${MAX_NOTE_CHARS} 字符`);
+  }
+  if (patch.summary !== undefined && charLen(patch.summary) > MAX_SUMMARY_CHARS) {
+    throw new StoreError("INVALID_INPUT", `摘要不能超过 ${MAX_SUMMARY_CHARS} 字符`);
+  }
+  if (patch.readStatus !== undefined && !VALID_READ_STATUSES.has(patch.readStatus)) {
+    throw new StoreError("INVALID_INPUT", `无效的阅读状态 '${String(patch.readStatus)}'`);
+  }
+
+  try {
+    const db = openKnowledgeDb();
+    const ts = nowIso();
+    const source = patch.source || "web";
+
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const prev = db
+        .prepare(
+          `SELECT tweet_id, note_md, summary, starred, read_status, source, created_at, updated_at, deleted_at
+           FROM bookmark_annotations WHERE tweet_id = ?`
+        )
+        .get(cleanId) as
+        | {
+            tweet_id: string;
+            note_md: string;
+            summary: string;
+            starred: number;
+            read_status: string;
+            source: string;
+            created_at: string;
+            updated_at: string;
+            deleted_at: string | null;
+          }
+        | undefined;
+
+      const prevNote = prev && prev.deleted_at === null ? prev.note_md || "" : "";
+      const nextNote = patch.noteMd !== undefined ? patch.noteMd : prevNote;
+      const nextSummary =
+        patch.summary !== undefined
+          ? patch.summary.trim()
+          : prev && prev.deleted_at === null
+            ? prev.summary || ""
+            : "";
+      const nextStarred =
+        patch.starred !== undefined
+          ? patch.starred
+            ? 1
+            : 0
+          : prev && prev.deleted_at === null
+            ? prev.starred
+            : 0;
+      const nextReadStatus: ReadStatus =
+        patch.readStatus !== undefined
+          ? patch.readStatus
+          : prev && prev.deleted_at === null && VALID_READ_STATUSES.has(prev.read_status as ReadStatus)
+            ? (prev.read_status as ReadStatus)
+            : "unread";
+
+      // Archive previous non-empty note before overwriting to protect against accidental loss
+      if (patch.noteMd !== undefined && prevNote.trim().length > 0 && prevNote !== nextNote) {
+        const reason = patch.revisionReason || (source === "mcp" ? "mcp_overwrite" : "edit");
+        db.prepare(
+          `INSERT INTO note_revisions (tweet_id, previous_note_md, reason, created_at)
+           VALUES (?, ?, ?, ?)`
+        ).run(cleanId, prevNote, reason, ts);
+      }
+
+      const createdAt = prev ? prev.created_at : ts;
+      db.prepare(
+        `INSERT INTO bookmark_annotations
+         (tweet_id, note_md, summary, starred, read_status, source, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+         ON CONFLICT(tweet_id) DO UPDATE SET
+           note_md = excluded.note_md,
+           summary = excluded.summary,
+           starred = excluded.starred,
+           read_status = excluded.read_status,
+           source = excluded.source,
+           updated_at = excluded.updated_at,
+           deleted_at = NULL`
+      ).run(cleanId, nextNote, nextSummary, nextStarred, nextReadStatus, source, createdAt, ts);
+
+      bumpReadVersion(db);
+      db.exec("COMMIT");
+
+      return {
+        tweetId: cleanId,
+        noteMd: nextNote,
+        summary: nextSummary,
+        starred: nextStarred === 1,
+        readStatus: nextReadStatus,
+        source,
+        createdAt,
+        updatedAt: ts,
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  } catch (err) {
+    throw classifySqliteError(err);
+  }
+}
+
+export function getNoteRevisions(tweetId: string, limit = 20): NoteRevisionRecord[] {
+  const cleanId = tweetId.trim();
+  if (!cleanId) return [];
+  const safeLimit = Math.min(50, Math.max(1, limit));
+  return withExistingKnowledgeDbReadOnly([], (db) => {
+    const rows = db
+      .prepare(
+        `SELECT id, tweet_id, previous_note_md, reason, created_at
+         FROM note_revisions
+         WHERE tweet_id = ?
+         ORDER BY id DESC
+         LIMIT ?`
+      )
+      .all(cleanId, safeLimit) as {
+      id: number;
+      tweet_id: string;
+      previous_note_md: string;
+      reason: string;
+      created_at: string;
+    }[];
+    return rows.map((r) => ({
+      id: Number(r.id),
+      tweetId: r.tweet_id,
+      previousNoteMd: r.previous_note_md,
+      reason: r.reason,
+      createdAt: r.created_at,
+    }));
+  });
+}
+
+function normalizeCustomTag(raw: string): string {
+  const clean = raw.normalize("NFC").trim().replace(/\s+/g, " ");
+  if (!clean || charLen(clean) > MAX_TAG_CHARS) {
+    throw new StoreError("INVALID_INPUT", `标签须为 1-${MAX_TAG_CHARS} 字符`);
+  }
+  if (/[,\r\n]/.test(clean)) {
+    throw new StoreError("INVALID_INPUT", "标签不能包含逗号或换行符");
+  }
+  return clean;
+}
+
+export function updateBookmarkTags(
+  tweetId: string,
+  ops: { add?: string[]; remove?: string[] }
+): string[] {
+  const cleanId = tweetId.trim();
+  if (!cleanId) {
+    throw new StoreError("INVALID_INPUT", "tweetId 不能为空");
+  }
+  const toAdd = (ops.add || []).map(normalizeCustomTag);
+  const toRemove = (ops.remove || []).map(normalizeCustomTag);
+
+  try {
+    const db = openKnowledgeDb();
+    const ts = nowIso();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const tag of toRemove) {
+        db.prepare(
+          `UPDATE bookmark_tags SET deleted_at = ?, updated_at = ?
+           WHERE tweet_id = ? AND tag = ? AND deleted_at IS NULL`
+        ).run(ts, ts, cleanId, tag);
+      }
+
+      for (const tag of toAdd) {
+        db.prepare(
+          `INSERT INTO bookmark_tags (tweet_id, tag, created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, ?, NULL)
+           ON CONFLICT(tweet_id, tag) DO UPDATE SET
+             tag = excluded.tag,
+             updated_at = excluded.updated_at,
+             deleted_at = NULL`
+        ).run(cleanId, tag, ts, ts);
+      }
+
+      const active = db
+        .prepare(
+          `SELECT tag FROM bookmark_tags
+           WHERE tweet_id = ? AND deleted_at IS NULL
+           ORDER BY created_at ASC, tag ASC`
+        )
+        .all(cleanId) as { tag: string }[];
+
+      if (active.length > MAX_TAGS_PER_BOOKMARK) {
+        throw new StoreError("INVALID_INPUT", `单条书签最多关联 ${MAX_TAGS_PER_BOOKMARK} 个自定义标签`);
+      }
+
+      bumpReadVersion(db);
+      db.exec("COMMIT");
+      return active.map((r) => r.tag);
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  } catch (err) {
+    throw classifySqliteError(err);
+  }
+}
+
+export function listCollections(): CollectionRecord[] {
+  return loadBookmarkKnowledgeOverlay().collections;
+}
+
+function makeCollectionId(name: string): string {
+  const ascii = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  const suffix = crypto.randomBytes(3).toString("hex");
+  return ascii ? `col-${ascii}-${suffix}` : `col-${suffix}`;
+}
+
+export function createCollection(input: { name: string; description?: string }): CollectionRecord {
+  const name = (input.name || "").normalize("NFC").trim();
+  const description = (input.description || "").normalize("NFC").trim();
+  if (!name || charLen(name) > 80) {
+    throw new StoreError("INVALID_INPUT", "合集名称须为 1-80 字符");
+  }
+  if (charLen(description) > 500) {
+    throw new StoreError("INVALID_INPUT", "合集描述不能超过 500 字符");
+  }
+
+  try {
+    const db = openKnowledgeDb();
+    const ts = nowIso();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const dup = db
+        .prepare("SELECT id FROM collections WHERE deleted_at IS NULL AND LOWER(name) = LOWER(?)")
+        .get(name) as { id: string } | undefined;
+      if (dup) {
+        throw new StoreError("DUPLICATE_ENTRY", `已存在同名合集 '${name}'`, { existingId: dup.id });
+      }
+      const maxPos = (
+        db.prepare("SELECT COALESCE(MAX(position), -1) AS m FROM collections WHERE deleted_at IS NULL").get() as {
+          m: number;
+        }
+      ).m;
+      const id = makeCollectionId(name);
+      const pos = Number(maxPos) + 1;
+
+      db.prepare(
+        `INSERT INTO collections (id, name, description, position, created_at, updated_at, deleted_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL)`
+      ).run(id, name, description, pos, ts, ts);
+
+      bumpReadVersion(db);
+      db.exec("COMMIT");
+      return { id, name, description, position: pos, count: 0, createdAt: ts, updatedAt: ts };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  } catch (err) {
+    throw classifySqliteError(err);
+  }
+}
+
+export function updateCollection(
+  id: string,
+  patch: { name?: string; description?: string }
+): CollectionRecord {
+  const cleanId = id.trim();
+  if (!cleanId) throw new StoreError("INVALID_INPUT", "合集 ID 不能为空");
+  if (patch.name !== undefined) {
+    const trimmed = patch.name.normalize("NFC").trim();
+    if (!trimmed || charLen(trimmed) > 80) {
+      throw new StoreError("INVALID_INPUT", "合集名称须为 1-80 字符");
+    }
+  }
+  if (patch.description !== undefined && charLen(patch.description) > 500) {
+    throw new StoreError("INVALID_INPUT", "合集描述不能超过 500 字符");
+  }
+
+  try {
+    const db = openKnowledgeDb();
+    const ts = nowIso();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const cur = db
+        .prepare("SELECT id, name, description, position, created_at FROM collections WHERE id = ? AND deleted_at IS NULL")
+        .get(cleanId) as
+        | { id: string; name: string; description: string; position: number; created_at: string }
+        | undefined;
+      if (!cur) throw new StoreError("NOT_FOUND", `未找到合集 '${cleanId}'`);
+
+      const nextName = patch.name !== undefined ? patch.name.normalize("NFC").trim() : cur.name;
+      const nextDesc = patch.description !== undefined ? patch.description.normalize("NFC").trim() : cur.description;
+
+      if (nextName.toLowerCase() !== cur.name.toLowerCase()) {
+        const dup = db
+          .prepare("SELECT id FROM collections WHERE deleted_at IS NULL AND LOWER(name) = LOWER(?) AND id != ?")
+          .get(nextName, cleanId) as { id: string } | undefined;
+        if (dup) {
+          throw new StoreError("DUPLICATE_ENTRY", `已存在同名合集 '${nextName}'`, { existingId: dup.id });
+        }
+      }
+
+      db.prepare("UPDATE collections SET name = ?, description = ?, updated_at = ? WHERE id = ?").run(
+        nextName,
+        nextDesc,
+        ts,
+        cleanId
+      );
+      const countRow = db
+        .prepare("SELECT COUNT(*) AS c FROM collection_items WHERE collection_id = ? AND deleted_at IS NULL")
+        .get(cleanId) as { c: number };
+      bumpReadVersion(db);
+      db.exec("COMMIT");
+
+      return {
+        id: cleanId,
+        name: nextName,
+        description: nextDesc,
+        position: cur.position,
+        count: Number(countRow.c || 0),
+        createdAt: cur.created_at,
+        updatedAt: ts,
+      };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  } catch (err) {
+    throw classifySqliteError(err);
+  }
+}
+
+export function deleteCollection(id: string): { deleted: boolean; id: string } {
+  const cleanId = id.trim();
+  if (!cleanId) throw new StoreError("INVALID_INPUT", "合集 ID 不能为空");
+
+  try {
+    const db = openKnowledgeDb();
+    const ts = nowIso();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const cur = db
+        .prepare("SELECT id FROM collections WHERE id = ? AND deleted_at IS NULL")
+        .get(cleanId) as { id: string } | undefined;
+      if (!cur) throw new StoreError("NOT_FOUND", `未找到合集 '${cleanId}'`);
+
+      db.prepare("UPDATE collections SET deleted_at = ?, updated_at = ? WHERE id = ?").run(ts, ts, cleanId);
+      db.prepare("UPDATE collection_items SET deleted_at = ?, updated_at = ? WHERE collection_id = ? AND deleted_at IS NULL").run(
+        ts,
+        ts,
+        cleanId
+      );
+      bumpReadVersion(db);
+      db.exec("COMMIT");
+      return { deleted: true, id: cleanId };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  } catch (err) {
+    throw classifySqliteError(err);
+  }
+}
+
+export function setCollectionItem(
+  collectionId: string,
+  tweetId: string,
+  present: boolean
+): { collectionId: string; tweetId: string; present: boolean; collections: { id: string; name: string }[] } {
+  const cleanCol = collectionId.trim();
+  const cleanTweet = tweetId.trim();
+  if (!cleanCol || !cleanTweet) {
+    throw new StoreError("INVALID_INPUT", "collectionId 与 tweetId 均不能为空");
+  }
+
+  try {
+    const db = openKnowledgeDb();
+    const ts = nowIso();
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      const col = db
+        .prepare("SELECT id FROM collections WHERE id = ? AND deleted_at IS NULL")
+        .get(cleanCol) as { id: string } | undefined;
+      if (!col) throw new StoreError("NOT_FOUND", `未找到合集 '${cleanCol}'`);
+
+      if (present) {
+        db.prepare(
+          `INSERT INTO collection_items (collection_id, tweet_id, position, added_at, updated_at, deleted_at)
+           VALUES (?, ?, 0, ?, ?, NULL)
+           ON CONFLICT(collection_id, tweet_id) DO UPDATE SET
+             updated_at = excluded.updated_at,
+             deleted_at = NULL`
+        ).run(cleanCol, cleanTweet, ts, ts);
+      } else {
+        db.prepare(
+          `UPDATE collection_items SET deleted_at = ?, updated_at = ?
+           WHERE collection_id = ? AND tweet_id = ? AND deleted_at IS NULL`
+        ).run(ts, ts, cleanCol, cleanTweet);
+      }
+
+      const rows = db
+        .prepare(
+          `SELECT c.id, c.name
+           FROM collection_items ci
+           JOIN collections c ON c.id = ci.collection_id
+           WHERE ci.tweet_id = ? AND ci.deleted_at IS NULL AND c.deleted_at IS NULL
+           ORDER BY c.position ASC, ci.added_at ASC`
+        )
+        .all(cleanTweet) as { id: string; name: string }[];
+
+      bumpReadVersion(db);
+      db.exec("COMMIT");
+      return { collectionId: cleanCol, tweetId: cleanTweet, present, collections: rows };
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  } catch (err) {
+    throw classifySqliteError(err);
+  }
+}
+
+// ============================================================================
+// Direction A (002 T018): Opt-in Local Learning Dashboard & Backlink Counts
+// ============================================================================
+
+export function getLearningBacklinkCounts(scopeArg = "global"): Map<string, number> {
+  const empty = new Map<string, number>();
+  if (!isLearningEnabled() || !isLearningUiEnabled()) return empty;
+  const scope = validateScope(scopeArg);
+  if (!isScopeAuthorized(scope)) return empty;
+
+  return withExistingKnowledgeDbReadOnly(empty, (db) => {
+    const rawScopes = scope === "global" ? ["global"] : [scope, "global"];
+    const scopes = rawScopes.filter((s) => isScopeAuthorized(s));
+    if (scopes.length === 0) return empty;
+    const placeholders = scopes.map(() => "?").join(",");
+
+    const rows = db
+      .prepare(
+        `SELECT s.tweet_id, COUNT(DISTINCT e.knowledge_id) AS c
+         FROM knowledge_sources s
+         JOIN knowledge_entries e ON e.knowledge_id = s.knowledge_id AND e.current_version = s.version
+         WHERE e.deleted_at IS NULL AND s.kind = 'bookmark' AND s.tweet_id IS NOT NULL
+           AND e.scope IN (${placeholders})
+         GROUP BY s.tweet_id`
+      )
+      .all(...scopes) as { tweet_id: string; c: number }[];
+
+    const out = new Map<string, number>();
+    for (const r of rows) {
+      out.set(r.tweet_id, Number(r.c || 0));
+    }
+    return out;
+  });
+}
+
+export interface LearningDashboardEntry {
+  knowledge_id: string;
+  scope: string;
+  current_version: number;
+  head_event_id: string;
+  state: "active" | "withdrawn";
+  role: "decision" | "caution";
+  question: string;
+  conclusion: string;
+  topics: string[];
+  acceptance: AcceptanceState;
+  evidence: EvidenceState;
+  practice: PracticeState;
+  constraints: string[];
+  applies_when: string[];
+  rejected_options: RejectedOption[];
+  sources: ResolvedSource[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LearningDashboardData {
+  scope: string;
+  stats: {
+    activeEntries: number;
+    confirmedDecisions: number;
+    cautionEntries: number;
+    withdrawnEntries: number;
+    activeAliases: number;
+    activeFeedback: number;
+    totalEvents: number;
+    undoneEvents: number;
+    traces: number;
+  };
+  entries: LearningDashboardEntry[];
+  aliases: {
+    alias_id: string;
+    scope: string;
+    intent: string;
+    term: string;
+    expansion: string;
+    relation: AliasRelation;
+    head_event_id: string;
+    updated_at: string;
+  }[];
+  feedback: {
+    feedback_id: string;
+    scope: string;
+    intent: string;
+    tweet_id: string;
+    direction: FeedbackDirection;
+    reason: string;
+    learning_event_id: string;
+    created_at: string;
+  }[];
+}
+
+export function getLearningDashboard(scopeArg = "global"): LearningDashboardData {
+  if (!isLearningEnabled() || !isLearningUiEnabled()) {
+    throw new StoreError("DISABLED", "本地知识演化视图未启用");
+  }
+  const scope = validateScope(scopeArg);
+  if (!isScopeAuthorized(scope)) {
+    throw new StoreError("NOT_FOUND", `未授权访问 scope '${scope}'`);
+  }
+
+  const empty: LearningDashboardData = {
+    scope,
+    stats: {
+      activeEntries: 0,
+      confirmedDecisions: 0,
+      cautionEntries: 0,
+      withdrawnEntries: 0,
+      activeAliases: 0,
+      activeFeedback: 0,
+      totalEvents: 0,
+      undoneEvents: 0,
+      traces: 0,
+    },
+    entries: [],
+    aliases: [],
+    feedback: [],
+  };
+
+  return withExistingKnowledgeDbReadOnly(empty, (db) => {
+    const rawScopes = scope === "global" ? ["global"] : [scope, "global"];
+    const scopes = rawScopes.filter((s) => isScopeAuthorized(s));
+    if (scopes.length === 0) return empty;
+    const placeholders = scopes.map(() => "?").join(",");
+
+    const rows = db
+      .prepare(
+        `SELECT e.knowledge_id, e.scope, e.topics_json, e.current_version, e.head_event_id,
+                e.created_at, e.updated_at, e.deleted_at, r.snapshot_json
+         FROM knowledge_entries e
+         JOIN knowledge_revisions r ON r.knowledge_id = e.knowledge_id AND r.version = e.current_version
+         WHERE e.scope IN (${placeholders})
+         ORDER BY CASE WHEN e.deleted_at IS NULL THEN 0 ELSE 1 END, e.updated_at DESC
+         LIMIT 120`
+      )
+      .all(...scopes) as {
+      knowledge_id: string;
+      scope: string;
+      topics_json: string;
+      current_version: number;
+      head_event_id: string;
+      created_at: string;
+      updated_at: string;
+      deleted_at: string | null;
+      snapshot_json: string;
+    }[];
+
+    const srcStmt = db.prepare(
+      `SELECT kind, tweet_id, author_handle, url, locator, claim, detail
+       FROM knowledge_sources
+       WHERE knowledge_id = ? AND version = ?
+       ORDER BY ordinal ASC`
+    );
+
+    let activeEntries = 0;
+    let confirmedDecisions = 0;
+    let cautionEntries = 0;
+    let withdrawnEntries = 0;
+
+    const entries: LearningDashboardEntry[] = rows.map((r) => {
+      const snap = JSON.parse(r.snapshot_json) as StoredEntrySnapshot;
+      const srcRows = srcStmt.all(r.knowledge_id, r.current_version) as {
+        kind: SourceKind;
+        tweet_id: string | null;
+        author_handle: string | null;
+        url: string | null;
+        locator: string | null;
+        claim: string;
+        detail: string | null;
+      }[];
+      const sources: ResolvedSource[] = srcRows.map((s) => ({
+        kind: s.kind,
+        ...(s.tweet_id ? { tweet_id: s.tweet_id } : {}),
+        ...(s.author_handle ? { author_handle: s.author_handle } : {}),
+        ...(s.url ? { url: s.url } : {}),
+        ...(s.locator ? { locator: s.locator } : {}),
+        claim: s.claim,
+        ...(s.detail ? { detail: s.detail } : {}),
+      }));
+
+      const state: "active" | "withdrawn" = r.deleted_at ? "withdrawn" : "active";
+      const role: "decision" | "caution" =
+        snap.acceptance === "rejected" || snap.practice === "failed" ? "caution" : "decision";
+
+      if (state === "active") {
+        activeEntries++;
+        if (role === "decision" && snap.acceptance === "confirmed") confirmedDecisions++;
+        else cautionEntries++;
+      } else {
+        withdrawnEntries++;
+      }
+
+      return {
+        knowledge_id: r.knowledge_id,
+        scope: r.scope,
+        current_version: r.current_version,
+        head_event_id: r.head_event_id,
+        state,
+        role,
+        question: snap.question,
+        conclusion: snap.conclusion,
+        topics: snap.topics || (JSON.parse(r.topics_json) as string[]),
+        acceptance: snap.acceptance,
+        evidence: snap.evidence,
+        practice: snap.practice,
+        constraints: snap.constraints || [],
+        applies_when: snap.applies_when || [],
+        rejected_options: snap.rejected_options || [],
+        sources,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+      };
+    });
+
+    const aliases = db
+      .prepare(
+        `SELECT alias_id, scope, intent, term, expansion, relation, head_event_id, updated_at
+         FROM query_aliases
+         WHERE deleted_at IS NULL AND scope IN (${placeholders})
+         ORDER BY updated_at DESC
+         LIMIT 100`
+      )
+      .all(...scopes) as LearningDashboardData["aliases"];
+
+    const feedback = db
+      .prepare(
+        `SELECT feedback_id, scope, intent, tweet_id, direction, reason, learning_event_id, created_at
+         FROM retrieval_feedback
+         WHERE deleted_at IS NULL AND scope = ?
+         ORDER BY created_at DESC
+         LIMIT 100`
+      )
+      .all(scope) as LearningDashboardData["feedback"];
+
+    const totalEvents = (
+      db.prepare("SELECT COUNT(*) AS c FROM learning_events").get() as { c: number }
+    ).c;
+    const undoneEvents = (
+      db.prepare("SELECT COUNT(*) AS c FROM learning_events WHERE undo_of IS NOT NULL").get() as { c: number }
+    ).c;
+    const traces = (
+      db.prepare("SELECT COUNT(*) AS c FROM interaction_logs").get() as { c: number }
+    ).c;
+
+    return {
+      scope,
+      stats: {
+        activeEntries,
+        confirmedDecisions,
+        cautionEntries,
+        withdrawnEntries,
+        activeAliases: aliases.length,
+        activeFeedback: feedback.length,
+        totalEvents,
+        undoneEvents,
+        traces,
+      },
+      entries,
+      aliases,
+      feedback,
+    };
   });
 }

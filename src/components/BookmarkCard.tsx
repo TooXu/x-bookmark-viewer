@@ -15,18 +15,32 @@ import {
   RefreshCw,
   Copy,
   Check,
+  Star,
+  StickyNote,
+  Folder,
+  Brain,
+  Quote,
 } from "lucide-react";
-import type { BookmarkItem, MatchField, SortMode } from "../lib/types";
+import type { BookmarkItem, CollectionFacet, MatchField, SortMode } from "../lib/types";
 import { fmtNum, formatMinute, formatTime, linkify } from "../lib/utils";
 import { MediaGrid } from "./MediaGrid";
 import { LinkPreview } from "./LinkPreview";
+import { BookmarkKnowledgePanel } from "./BookmarkKnowledgePanel";
 
 interface Props {
   bm: BookmarkItem;
   sort?: SortMode;
   highlightTerms?: string[];
   activeTopics?: string[];
+  allCollections?: CollectionFacet[];
+  allCustomTags?: { tag: string; count: number }[];
+  learningUiEnabled?: boolean;
   onTopicClick?: (topic: string) => void;
+  onCustomTagClick?: (tag: string) => void;
+  onCollectionClick?: (collectionId: string) => void;
+  onOpenLearningTab?: (knowledgeId?: string) => void;
+  onPatched?: (id: string, patch: Partial<BookmarkItem>) => void;
+  onKnowledgeMutated?: () => void;
   onImageClick: (url: string) => void;
 }
 
@@ -39,7 +53,11 @@ interface ArticleData {
 }
 
 const MATCH_LABELS: Partial<Record<MatchField, string>> = {
+  note: "个人笔记",
+  customTag: "自定义标签",
+  quoted: "引用推文",
   article: "长文全文",
+  webpage: "归档外链",
   preview: "外链摘要",
   ocr: "图片文字",
   author: "作者",
@@ -53,13 +71,22 @@ export function BookmarkCard({
   sort = "bookmarked",
   highlightTerms = [],
   activeTopics = [],
+  allCollections = [],
+  allCustomTags = [],
+  learningUiEnabled = false,
   onTopicClick,
+  onCustomTagClick,
+  onCollectionClick,
+  onOpenLearningTab,
+  onPatched,
+  onKnowledgeMutated,
   onImageClick,
 }: Props) {
   const [expanded, setExpanded] = useState(false);
   const [articleLoading, setArticleLoading] = useState(false);
   const [articleContent, setArticleContent] = useState<ArticleData | null>(null);
   const [copied, setCopied] = useState(false);
+  const [starBusy, setStarBusy] = useState(false);
   const cardRef = useRef<HTMLElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -76,6 +103,33 @@ export function BookmarkCard({
       }
     };
   }, []);
+
+  const handleToggleStar = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (starBusy) return;
+      const nextStarred = !bm.starred;
+      setStarBusy(true);
+      onPatched?.(bm.id, { starred: nextStarred || undefined });
+      try {
+        const res = await fetch(`/api/knowledge/bookmarks/${encodeURIComponent(bm.id)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ starred: nextStarred }),
+        });
+        if (!res.ok) {
+          onPatched?.(bm.id, { starred: bm.starred });
+        } else {
+          onKnowledgeMutated?.();
+        }
+      } catch {
+        onPatched?.(bm.id, { starred: bm.starred });
+      } finally {
+        setStarBusy(false);
+      }
+    },
+    [bm.id, bm.starred, starBusy, onPatched, onKnowledgeMutated]
+  );
 
   const handleCopyLink = useCallback(
     async (e: React.MouseEvent) => {
@@ -144,26 +198,22 @@ export function BookmarkCard({
     [articleLink, bm.id]
   );
 
-  // Auto-fetch X Article content the first time the card is expanded
-  useEffect(() => {
-    if (expanded && articleLink && !articleContent && !articleLoading) {
-      fetchArticle();
+  const openCard = useCallback(() => {
+    setExpanded(true);
+    if (articleLink && !articleContent && !articleLoading) {
+      void fetchArticle();
     }
-  }, [expanded, articleLink, articleContent, articleLoading, fetchArticle]);
+  }, [articleLink, articleContent, articleLoading, fetchArticle]);
 
   const handleCardClick = () => {
-    // When collapsed, clicking anywhere on the card expands it.
-    // When already expanded, leave body clicks alone so users can freely select & copy text.
     if (!expanded) {
-      setExpanded(true);
+      openCard();
     }
   };
 
   const collapseCard = useCallback(() => {
     const rect = cardRef.current?.getBoundingClientRect();
     setExpanded(false);
-    // Zhihu-style scroll restore: if the user scrolled past the card's top while
-    // reading a tall expanded card, bring the collapsed card cleanly back into view.
     if (rect && rect.top < 72) {
       const targetTop = Math.max(0, window.scrollY + rect.top - 72);
       requestAnimationFrame(() => {
@@ -175,16 +225,21 @@ export function BookmarkCard({
   const toggleExpand = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (expanded) collapseCard();
-    else setExpanded(true);
+    else openCard();
   };
 
-  const expandLabel = articleLink
-    ? "展开长文"
-    : isLongText
-      ? "展开全文"
-      : "展开详情";
-
+  const expandLabel = articleLink ? "展开长文" : isLongText ? "展开全文" : "笔记 / 详情";
   const visibleTopics = expanded ? bm.topics : (bm.topics || []).slice(0, 3);
+  const hasCollapsedKnowledgeStrip =
+    !expanded &&
+    Boolean(
+      bm.note ||
+        bm.summary ||
+        (bm.customTags && bm.customTags.length > 0) ||
+        (bm.collections && bm.collections.length > 0) ||
+        bm.hasArchivedWebpage ||
+        (learningUiEnabled && (bm.learningCount || 0) > 0)
+    );
 
   return (
     <article
@@ -193,10 +248,12 @@ export function BookmarkCard({
       className={`bg-white border rounded-2xl p-3.5 sm:p-4 transition-all duration-150 ${
         expanded
           ? "border-blue-300 ring-1 ring-blue-500/15 shadow-md shadow-slate-900/[0.05]"
-          : "border-slate-200/90 shadow-xs hover:border-blue-300 hover:shadow-md hover:shadow-slate-900/[0.04] cursor-pointer"
+          : bm.starred
+            ? "border-amber-200/90 shadow-xs hover:border-amber-300 hover:shadow-md hover:shadow-slate-900/[0.04] cursor-pointer"
+            : "border-slate-200/90 shadow-xs hover:border-blue-300 hover:shadow-md hover:shadow-slate-900/[0.04] cursor-pointer"
       }`}
     >
-      {/* Author header (clicking header toggles collapse when expanded) */}
+      {/* Author header */}
       <div
         onClick={expanded ? toggleExpand : undefined}
         className={`flex items-start gap-2.5 sm:gap-3 mb-2.5 ${expanded ? "cursor-pointer group" : ""}`}
@@ -210,8 +267,11 @@ export function BookmarkCard({
           }}
         />
         <div className="min-w-0 flex-1">
-          <div className="font-semibold text-sm text-slate-900 truncate leading-snug group-hover:text-blue-700 transition-colors">
-            {bm.authorName}
+          <div className="flex items-center gap-1.5 min-w-0">
+            <span className="font-semibold text-sm text-slate-900 truncate leading-snug group-hover:text-blue-700 transition-colors">
+              {bm.authorName}
+            </span>
+            {bm.starred && <Star size={12} className="fill-amber-400 text-amber-500 shrink-0" />}
           </div>
           <div className="text-slate-500 text-xs truncate">
             @{bm.authorHandle}
@@ -250,14 +310,14 @@ export function BookmarkCard({
         </div>
       </div>
 
-      {/* Author bio (shown inline when expanded) */}
+      {/* Author bio (expanded) */}
       {expanded && bm.authorBio && (
         <p className="text-xs text-slate-600 bg-slate-50 border border-slate-100 rounded-xl px-3 py-2 mb-2.5 leading-relaxed">
           {bm.authorBio}
         </p>
       )}
 
-      {/* Match source hint when query hit non-text fields */}
+      {/* Match source hint */}
       {secondaryMatches.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5 mb-2 text-[11px]">
           <span className="inline-flex items-center gap-1 text-amber-700 bg-amber-50 border border-amber-200/80 px-2 py-0.5 rounded-full font-medium">
@@ -287,6 +347,42 @@ export function BookmarkCard({
           }`}
           dangerouslySetInnerHTML={{ __html: linkify(bm.text || "", highlightTerms) }}
         />
+      )}
+
+      {/* Quoted Tweet Card (Phase 2 T011) */}
+      {bm.quotedTweet && (bm.quotedTweet.text || bm.quotedTweet.url) && (
+        <div className="mb-2.5 rounded-xl border border-slate-200/90 border-l-[3px] border-l-blue-400 bg-slate-50/75 px-3 py-2.5">
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <div className="flex items-center gap-1.5 min-w-0 text-xs">
+              <Quote size={12} className="text-blue-500 shrink-0" />
+              <span className="font-semibold text-slate-800 truncate">
+                {bm.quotedTweet.authorName || bm.quotedTweet.authorHandle || "引用推文"}
+              </span>
+              {bm.quotedTweet.authorHandle && (
+                <span className="text-slate-500 truncate">@{bm.quotedTweet.authorHandle}</span>
+              )}
+            </div>
+            {bm.quotedTweet.url && (
+              <a
+                href={bm.quotedTweet.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => e.stopPropagation()}
+                className="inline-flex items-center gap-0.5 text-[11px] text-blue-600 hover:underline shrink-0"
+              >
+                原推 <ExternalLink size={10} />
+              </a>
+            )}
+          </div>
+          {bm.quotedTweet.text && (
+            <div
+              className={`text-xs text-slate-700 whitespace-pre-wrap break-words leading-relaxed ${
+                expanded ? "" : "line-clamp-4"
+              }`}
+              dangerouslySetInnerHTML={{ __html: linkify(bm.quotedTweet.text, highlightTerms) }}
+            />
+          )}
+        </div>
       )}
 
       {/* Expanded inline X Article reader */}
@@ -379,7 +475,7 @@ export function BookmarkCard({
         </div>
       )}
 
-      {/* Local video player when expanded & mp4 cached locally */}
+      {/* Local video player when expanded */}
       {expanded && bm.localVideos && bm.localVideos.length > 0 && (
         <div className="space-y-2 mb-2.5" onClick={(e) => e.stopPropagation()}>
           {bm.localVideos.map((src, idx) => (
@@ -395,7 +491,7 @@ export function BookmarkCard({
         </div>
       )}
 
-      {/* Media (skip duplicate thumbnails when local video players are shown in expanded view) */}
+      {/* Media */}
       {!(expanded && bm.localVideos && bm.localVideos.length > 0 && bm.media.length <= bm.localVideos.length) && (
         <MediaGrid
           media={bm.media}
@@ -408,6 +504,79 @@ export function BookmarkCard({
       {externalLinks.map((link) => (
         <LinkPreview key={link} link={link} />
       ))}
+
+      {/* Collapsed Personal Knowledge Summary Strip */}
+      {hasCollapsedKnowledgeStrip && (
+        <div className="mt-2.5 pt-2 border-t border-slate-100 space-y-1.5">
+          {(bm.summary || bm.note) && (
+            <div className="flex items-start gap-1.5 text-xs text-emerald-900 bg-emerald-50/60 border border-emerald-200/70 rounded-lg px-2.5 py-1.5">
+              <StickyNote size={13} className="text-emerald-600 shrink-0 mt-0.5" />
+              <span className="line-clamp-2 leading-relaxed">
+                {bm.summary || bm.note}
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(bm.collections || []).map((col) => (
+              <button
+                key={col.id}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCollectionClick?.(col.id);
+                }}
+                className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200/80 text-indigo-700 hover:bg-indigo-100/70 cursor-pointer transition-colors"
+              >
+                <Folder size={10} /> {col.name}
+              </button>
+            ))}
+
+            {(bm.customTags || []).map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCustomTagClick?.(tag);
+                }}
+                className="inline-flex items-center text-[11px] font-medium px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200/80 text-teal-800 hover:bg-teal-100/70 cursor-pointer transition-colors"
+              >
+                #{tag}
+              </button>
+            ))}
+
+            {bm.hasArchivedWebpage && (
+              <span className="inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200/80 text-sky-700">
+                <Globe size={10} /> 已归档外链
+                {(bm.archivedWebpages?.length || 0) > 1 ? ` ×${bm.archivedWebpages!.length}` : ""}
+              </span>
+            )}
+
+            {learningUiEnabled && (bm.learningCount || 0) > 0 && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded-full bg-violet-50 border border-violet-200/80 text-violet-700">
+                <Brain size={10} /> {bm.learningCount} 条知识决策
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Expanded Personal Knowledge Workbench (Note / Tags / Collections / Archived Webpages / Learning Backlinks) */}
+      {expanded && (
+        <BookmarkKnowledgePanel
+          key={bm.id}
+          bm={bm}
+          allCollections={allCollections}
+          allCustomTags={allCustomTags}
+          learningUiEnabled={learningUiEnabled}
+          onPatched={(id, patch) => onPatched?.(id, patch)}
+          onKnowledgeMutated={() => onKnowledgeMutated?.()}
+          onCustomTagClick={onCustomTagClick}
+          onCollectionClick={onCollectionClick}
+          onOpenLearningTab={onOpenLearningTab}
+        />
+      )}
 
       {/* Extra details metadata strip + full topic tags when expanded */}
       {expanded && (
@@ -457,7 +626,7 @@ export function BookmarkCard({
         </div>
       )}
 
-      {/* Footer: sticks to viewport bottom (Zhihu-style) whenever an expanded card exceeds the viewport */}
+      {/* Sticky Footer */}
       <div
         className={`flex flex-wrap items-center justify-between gap-2 mt-3 ${
           expanded
@@ -502,6 +671,22 @@ export function BookmarkCard({
                 </button>
               );
             })}
+
+          <button
+            type="button"
+            disabled={starBusy}
+            onClick={handleToggleStar}
+            title={bm.starred ? "取消星标" : "加星标精选"}
+            aria-label={bm.starred ? "取消星标" : "加星标精选"}
+            aria-pressed={Boolean(bm.starred)}
+            className={`inline-flex items-center justify-center p-1.5 rounded-lg cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30 ${
+              bm.starred
+                ? "text-amber-500 bg-amber-50 hover:bg-amber-100/70"
+                : "text-slate-400 hover:text-amber-500 hover:bg-slate-100/80"
+            }`}
+          >
+            <Star size={14} className={bm.starred ? "fill-amber-400" : ""} />
+          </button>
 
           <button
             type="button"

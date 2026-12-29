@@ -6,7 +6,10 @@ import { getEnrichmentVersionKey, loadEnrichmentIndex, urlHash } from "../server
 import {
   FeedbackAdjustment,
   getEmbeddingStats,
+  getReadVersion,
   getWebpageArchiveStats,
+  loadBookmarkKnowledgeOverlay,
+  ReadStatus,
 } from "../server/lib/knowledge-store.js";
 import { ALL_TOPIC_LABELS, classifyTopics, detectContentFlags } from "../server/lib/topics.js";
 
@@ -75,6 +78,12 @@ export interface KnowledgeDoc {
   webpageUrl: string;
   previewText: string;
   ocrText: string;
+  note: string;
+  summary: string;
+  starred: boolean;
+  readStatus: ReadStatus;
+  customTags: string[];
+  collections: { id: string; name: string }[];
   authorHandle: string;
   authorName: string;
   authorBio: string;
@@ -105,6 +114,8 @@ export interface KnowledgeDoc {
   domainLower: string;
   linksLower: string;
   topicsLower: string[];
+  customTagsLower: string[];
+  noteLower: string;
   articleTitleLower: string;
   articleContentLower: string;
   webpageTitleLower: string;
@@ -113,6 +124,7 @@ export interface KnowledgeDoc {
   ocrTextLower: string;
   // Precomputed BM25 field term frequencies and lengths
   fieldTf: {
+    personal: Map<string, number>;
     articleTitle: Map<string, number>;
     text: Map<string, number>;
     quoted: Map<string, number>;
@@ -122,6 +134,7 @@ export interface KnowledgeDoc {
     webpageContent: Map<string, number>;
   };
   fieldLen: {
+    personal: number;
     articleTitle: number;
     text: number;
     quoted: number;
@@ -139,6 +152,7 @@ interface KnowledgeIndex {
   byId: Map<string, KnowledgeDoc>;
   df: Map<string, number>;
   avgLen: {
+    personal: number;
     articleTitle: number;
     text: number;
     quoted: number;
@@ -149,6 +163,7 @@ interface KnowledgeIndex {
   };
   mtimeMs: number;
   enrichKey: string;
+  readVersion: number;
 }
 
 const STOPWORDS = new Set([
@@ -310,6 +325,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       byId: new Map(),
       df: new Map(),
       avgLen: {
+        personal: 1,
         articleTitle: 1,
         text: 1,
         quoted: 1,
@@ -320,11 +336,18 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       },
       mtimeMs: 0,
       enrichKey: "",
+      readVersion: 0,
     };
   }
 
   const enrichKey = getEnrichmentVersionKey();
-  if (cachedIndex && cachedIndex.mtimeMs === mtimeMs && cachedIndex.enrichKey === enrichKey) {
+  const readVersion = getReadVersion();
+  if (
+    cachedIndex &&
+    cachedIndex.mtimeMs === mtimeMs &&
+    cachedIndex.enrichKey === enrichKey &&
+    cachedIndex.readVersion === readVersion
+  ) {
     return cachedIndex;
   }
 
@@ -338,6 +361,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       byId: new Map(),
       df: new Map(),
       avgLen: {
+        personal: 1,
         articleTitle: 1,
         text: 1,
         quoted: 1,
@@ -348,10 +372,12 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       },
       mtimeMs: 0,
       enrichKey: "",
+      readVersion: 0,
     };
   }
 
   const enriched = loadEnrichmentIndex();
+  const overlay = loadBookmarkKnowledgeOverlay();
   const docs: KnowledgeDoc[] = [];
 
   for (const line of raw.split("\n")) {
@@ -460,6 +486,16 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       .join(" ");
     const topics = classifyTopics(topicCorpus);
 
+    const ann = overlay.annotations.get(id);
+    const note = ann?.noteMd || "";
+    const summary = ann?.summary || "";
+    const starred = Boolean(ann?.starred);
+    const readStatus: ReadStatus = ann?.readStatus || "unread";
+    const customTags = overlay.tagsByTweet.get(id) || [];
+    const collections = overlay.collectionsByTweet.get(id) || [];
+    const personalCorpus = [summary, note, customTags.join(" ")].filter(Boolean).join(" ");
+
+    const tfPersonal = buildTfMap(personalCorpus);
     const tfArticleTitle = buildTfMap(articleTitle);
     const tfText = buildTfMap(text);
     const tfQuoted = buildTfMap(quotedText);
@@ -481,6 +517,12 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       webpageUrl: primaryWebpageUrl,
       previewText,
       ocrText,
+      note,
+      summary,
+      starred,
+      readStatus,
+      customTags,
+      collections,
       authorHandle,
       authorName,
       authorBio: row.author?.bio || "",
@@ -507,6 +549,8 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       domainLower: domain.toLowerCase(),
       linksLower: links.join(" ").toLowerCase(),
       topicsLower: topics.map((t) => t.toLowerCase()),
+      customTagsLower: customTags.map((t) => t.toLowerCase()),
+      noteLower: [summary, note].filter(Boolean).join(" ").toLowerCase(),
       articleTitleLower: articleTitle.toLowerCase(),
       articleContentLower: articleContent.toLowerCase(),
       webpageTitleLower: webpageTitle.toLowerCase(),
@@ -514,6 +558,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       previewTextLower: previewText.toLowerCase(),
       ocrTextLower: ocrText.toLowerCase(),
       fieldTf: {
+        personal: tfPersonal.tf,
         articleTitle: tfArticleTitle.tf,
         text: tfText.tf,
         quoted: tfQuoted.tf,
@@ -523,6 +568,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
         webpageContent: tfWebpageContent.tf,
       },
       fieldLen: {
+        personal: tfPersonal.len,
         articleTitle: tfArticleTitle.len,
         text: tfText.len,
         quoted: tfQuoted.len,
@@ -545,6 +591,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
   const byId = new Map<string, KnowledgeDoc>();
   const df = new Map<string, number>();
   const sumLen = {
+    personal: 0,
     articleTitle: 0,
     text: 0,
     quoted: 0,
@@ -556,6 +603,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
 
   for (const d of docs) {
     byId.set(d.id, d);
+    sumLen.personal += d.fieldLen.personal;
     sumLen.articleTitle += d.fieldLen.articleTitle;
     sumLen.text += d.fieldLen.text;
     sumLen.quoted += d.fieldLen.quoted;
@@ -581,6 +629,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     byId,
     df,
     avgLen: {
+      personal: Math.max(1, sumLen.personal / n),
       articleTitle: Math.max(1, sumLen.articleTitle / n),
       text: Math.max(1, sumLen.text / n),
       quoted: Math.max(1, sumLen.quoted / n),
@@ -591,6 +640,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     },
     mtimeMs,
     enrichKey,
+    readVersion,
   };
 
   return cachedIndex;
@@ -833,6 +883,13 @@ function runLexicalSearchInternal(params: SearchParams): {
   const scoreSingleTerm = (doc: KnowledgeDoc, term: string, idf: number, matchedFields: Set<string>): number => {
     let termScore = 0;
 
+    // Personal notes & custom tags carry the highest signal-to-noise weight (4.5)
+    const tfPersonal = doc.fieldTf.personal.get(term) || 0;
+    if (tfPersonal > 0) {
+      termScore += 4.5 * bm25Field(tfPersonal, doc.fieldLen.personal, index.avgLen.personal, idf);
+      matchedFields.add("note");
+    }
+
     const tfTitle = doc.fieldTf.articleTitle.get(term) || 0;
     if (tfTitle > 0) {
       termScore += 4.0 * bm25Field(tfTitle, doc.fieldLen.articleTitle, index.avgLen.articleTitle, idf);
@@ -876,7 +933,10 @@ function runLexicalSearchInternal(params: SearchParams): {
     }
 
     if (termScore === 0 && term.length >= 2) {
-      if (doc.articleTitleLower.includes(term)) {
+      if (doc.noteLower.includes(term) || doc.customTagsLower.some((ct) => ct.includes(term))) {
+        termScore += 3.5 * idf;
+        matchedFields.add("note");
+      } else if (doc.articleTitleLower.includes(term)) {
         termScore += 3.0 * idf;
         matchedFields.add("article_title");
       } else if (doc.textLower.includes(term)) {
@@ -945,7 +1005,7 @@ function runLexicalSearchInternal(params: SearchParams): {
     if (failed) continue;
 
     for (const t of pq.tags) {
-      if (!doc.topicsLower.some((tp) => tp.includes(t))) {
+      if (!doc.topicsLower.some((tp) => tp.includes(t)) && !doc.customTagsLower.some((ct) => ct.includes(t))) {
         failed = true;
         break;
       }
@@ -953,7 +1013,7 @@ function runLexicalSearchInternal(params: SearchParams): {
     if (failed) continue;
 
     for (const t of pq.excludedTags) {
-      if (doc.topicsLower.some((tp) => tp.includes(t))) {
+      if (doc.topicsLower.some((tp) => tp.includes(t)) || doc.customTagsLower.some((ct) => ct.includes(t))) {
         failed = true;
         break;
       }
@@ -963,6 +1023,8 @@ function runLexicalSearchInternal(params: SearchParams): {
     for (const ex of pq.excludedTerms) {
       if (
         doc.textLower.includes(ex) ||
+        doc.noteLower.includes(ex) ||
+        doc.customTagsLower.some((ct) => ct.includes(ex)) ||
         doc.quotedLower.includes(ex) ||
         doc.articleTitleLower.includes(ex) ||
         doc.articleContentLower.includes(ex) ||
@@ -981,6 +1043,8 @@ function runLexicalSearchInternal(params: SearchParams): {
     for (const ph of pq.phrases) {
       const hasPh =
         doc.textLower.includes(ph) ||
+        doc.noteLower.includes(ph) ||
+        doc.customTagsLower.some((ct) => ct.includes(ph)) ||
         doc.quotedLower.includes(ph) ||
         doc.articleTitleLower.includes(ph) ||
         doc.articleContentLower.includes(ph) ||
@@ -1442,6 +1506,12 @@ export interface BookmarkDetailItem {
   webpageContent?: string;
   webpageTotalLength?: number;
   webpageTruncated?: boolean;
+  note?: string;
+  summary?: string;
+  starred?: boolean;
+  readStatus?: ReadStatus;
+  customTags?: string[];
+  collections?: { id: string; name: string }[];
   previewText?: string;
   ocrText?: string;
   links: string[];
@@ -1536,6 +1606,12 @@ export function getBookmarkDetails(
             webpageTruncated: singleWp.truncated,
           }
         : {}),
+      ...(doc.note ? { note: doc.note } : {}),
+      ...(doc.summary ? { summary: doc.summary } : {}),
+      ...(doc.starred ? { starred: true } : {}),
+      ...(doc.readStatus !== "unread" ? { readStatus: doc.readStatus } : {}),
+      ...(doc.customTags.length > 0 ? { customTags: doc.customTags } : {}),
+      ...(doc.collections.length > 0 ? { collections: doc.collections } : {}),
       ...(doc.previewText ? { previewText: doc.previewText } : {}),
       ...(doc.ocrText ? { ocrText: doc.ocrText } : {}),
       links: doc.links,

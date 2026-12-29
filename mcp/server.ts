@@ -624,8 +624,22 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           `- 链接: ${bm.url}\n- 收藏时间: ${bm.bookmarkedDate} (${bm.bookmarkedAt}) | 发布时间: ${bm.postedDate} (${bm.postedAt})\n- 互动: ❤️ ${bm.engagement.likes} | 🔁 ${bm.engagement.retweets} | 💬 ${bm.engagement.replies} | 🔖 ${bm.engagement.bookmarks}`
         );
         if (bm.topics.length > 0) lines.push(`- 主题: ${bm.topics.join(" · ")}`);
+        if (bm.starred) lines.push(`- ⭐ 已星标精选`);
+        if (bm.readStatus) lines.push(`- 阅读状态: ${bm.readStatus}`);
+        if (bm.customTags && bm.customTags.length > 0) {
+          lines.push(`- 自定义标签: ${bm.customTags.map((t) => `#${t}`).join(" ")}`);
+        }
+        if (bm.collections && bm.collections.length > 0) {
+          lines.push(`- 所属合集: ${bm.collections.map((c) => c.name).join(" · ")}`);
+        }
+        if (bm.summary) lines.push(`- 个人摘要: ${bm.summary}`);
         if (bm.authorBio) lines.push(`- 作者简介: ${bm.authorBio}`);
         if (bm.links.length > 0) lines.push(`- 外链: ${bm.links.join(" , ")}`);
+        if (bm.note) {
+          lines.push("");
+          lines.push("### 个人笔记");
+          lines.push(bm.note);
+        }
         lines.push("");
         lines.push("### 推文正文");
         lines.push(bm.text || "（无正文）");

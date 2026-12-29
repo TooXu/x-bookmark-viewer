@@ -13,6 +13,7 @@
     "test:learning": "node scripts/test-learning-c1.mjs",
     "test:mcp-http": "node scripts/test-mcp-http.mjs",
     "test:direction-b": "node scripts/test-direction-b.mjs",
+    "test:direction-a": "node scripts/test-direction-a.mjs",
     "build": "tsc -b && tsc -p tsconfig.server.json && tsc -p tsconfig.mcp.json && vite build",
     "start": "NODE_ENV=production tsx server/index.ts",
     "start:prod": "npm run build && npm run start",
