@@ -1,7 +1,9 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
+import { EmbeddingProvider, searchSemanticRankings } from "../server/lib/embeddings.js";
 import { getEnrichmentVersionKey, loadEnrichmentIndex, urlHash } from "../server/lib/enrichment.js";
+import { FeedbackAdjustment, getEmbeddingStats } from "../server/lib/knowledge-store.js";
 import { ALL_TOPIC_LABELS, classifyTopics, detectContentFlags } from "../server/lib/topics.js";
 
 export const DATA_DIR = process.env.X_DATA_DIR || path.join(os.homedir(), ".fieldtheory/bookmarks");
@@ -56,6 +58,9 @@ export interface KnowledgeDoc {
   quotedTweet: QuotedTweet | null;
   articleTitle: string;
   articleContent: string;
+  webpageTitle: string;
+  webpageContent: string;
+  webpageUrl: string;
   previewText: string;
   ocrText: string;
   authorHandle: string;
@@ -90,6 +95,8 @@ export interface KnowledgeDoc {
   topicsLower: string[];
   articleTitleLower: string;
   articleContentLower: string;
+  webpageTitleLower: string;
+  webpageContentLower: string;
   previewTextLower: string;
   ocrTextLower: string;
   // Precomputed BM25 field term frequencies and lengths
@@ -100,6 +107,7 @@ export interface KnowledgeDoc {
     meta: Map<string, number>;
     enrichment: Map<string, number>;
     articleContent: Map<string, number>;
+    webpageContent: Map<string, number>;
   };
   fieldLen: {
     articleTitle: number;
@@ -108,6 +116,7 @@ export interface KnowledgeDoc {
     meta: number;
     enrichment: number;
     articleContent: number;
+    webpageContent: number;
   };
   _bmMs: number;
   _sort: bigint;
@@ -124,6 +133,7 @@ interface KnowledgeIndex {
     meta: number;
     enrichment: number;
     articleContent: number;
+    webpageContent: number;
   };
   mtimeMs: number;
   enrichKey: string;
@@ -287,7 +297,15 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       docs: [],
       byId: new Map(),
       df: new Map(),
-      avgLen: { articleTitle: 1, text: 1, quoted: 1, meta: 1, enrichment: 1, articleContent: 1 },
+      avgLen: {
+        articleTitle: 1,
+        text: 1,
+        quoted: 1,
+        meta: 1,
+        enrichment: 1,
+        articleContent: 1,
+        webpageContent: 1,
+      },
       mtimeMs: 0,
       enrichKey: "",
     };
@@ -307,7 +325,15 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       docs: [],
       byId: new Map(),
       df: new Map(),
-      avgLen: { articleTitle: 1, text: 1, quoted: 1, meta: 1, enrichment: 1, articleContent: 1 },
+      avgLen: {
+        articleTitle: 1,
+        text: 1,
+        quoted: 1,
+        meta: 1,
+        enrichment: 1,
+        articleContent: 1,
+        webpageContent: 1,
+      },
       mtimeMs: 0,
       enrichKey: "",
     };
@@ -374,6 +400,9 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     const articleContent = cachedArticle?.content || "";
 
     const previewParts: string[] = [];
+    const webpageTitleParts: string[] = [];
+    const webpageBodyParts: string[] = [];
+    let primaryWebpageUrl = "";
     for (const l of links) {
       const pv = enriched.previews.get(l) || enriched.previews.get(urlHash(l));
       if (pv) {
@@ -381,8 +410,16 @@ export function getKnowledgeIndex(): KnowledgeIndex {
         if (pv.description) previewParts.push(pv.description);
         if (pv.site) previewParts.push(pv.site);
       }
+      const wp = enriched.webpages.get(l) || enriched.webpages.get(urlHash(l));
+      if (wp && wp.content) {
+        if (!primaryWebpageUrl) primaryWebpageUrl = wp.url || l;
+        if (wp.title) webpageTitleParts.push(wp.title);
+        webpageBodyParts.push(wp.content);
+      }
     }
     const previewText = previewParts.join(" ");
+    const webpageTitle = webpageTitleParts.join(" · ");
+    const webpageContent = webpageBodyParts.join("\n\n---\n\n");
     const ocrText = enriched.ocr.get(id) || "";
 
     const topicCorpus = [
@@ -391,6 +428,8 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       links.join(" "),
       articleTitle,
       articleContent.slice(0, 1500),
+      webpageTitle,
+      webpageContent.slice(0, 1500),
       previewText,
       ocrText,
     ]
@@ -402,8 +441,9 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     const tfText = buildTfMap(text);
     const tfQuoted = buildTfMap(quotedText);
     const tfMeta = buildTfMap([authorHandle, authorName, topics.join(" "), domain, links.join(" ")].join(" "));
-    const tfEnrichment = buildTfMap([previewText, ocrText].join(" "));
+    const tfEnrichment = buildTfMap([previewText, webpageTitle, ocrText].join(" "));
     const tfArticleContent = buildTfMap(articleContent);
+    const tfWebpageContent = buildTfMap(webpageContent);
 
     docs.push({
       id,
@@ -412,6 +452,9 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       quotedTweet,
       articleTitle,
       articleContent,
+      webpageTitle,
+      webpageContent,
+      webpageUrl: primaryWebpageUrl,
       previewText,
       ocrText,
       authorHandle,
@@ -442,6 +485,8 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       topicsLower: topics.map((t) => t.toLowerCase()),
       articleTitleLower: articleTitle.toLowerCase(),
       articleContentLower: articleContent.toLowerCase(),
+      webpageTitleLower: webpageTitle.toLowerCase(),
+      webpageContentLower: webpageContent.toLowerCase(),
       previewTextLower: previewText.toLowerCase(),
       ocrTextLower: ocrText.toLowerCase(),
       fieldTf: {
@@ -451,6 +496,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
         meta: tfMeta.tf,
         enrichment: tfEnrichment.tf,
         articleContent: tfArticleContent.tf,
+        webpageContent: tfWebpageContent.tf,
       },
       fieldLen: {
         articleTitle: tfArticleTitle.len,
@@ -459,6 +505,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
         meta: tfMeta.len,
         enrichment: tfEnrichment.len,
         articleContent: tfArticleContent.len,
+        webpageContent: tfWebpageContent.len,
       },
       _bmMs: bookmarkedMs ?? 0,
       _sort: sortKey(row.sortIndex),
@@ -473,7 +520,15 @@ export function getKnowledgeIndex(): KnowledgeIndex {
 
   const byId = new Map<string, KnowledgeDoc>();
   const df = new Map<string, number>();
-  const sumLen = { articleTitle: 0, text: 0, quoted: 0, meta: 0, enrichment: 0, articleContent: 0 };
+  const sumLen = {
+    articleTitle: 0,
+    text: 0,
+    quoted: 0,
+    meta: 0,
+    enrichment: 0,
+    articleContent: 0,
+    webpageContent: 0,
+  };
 
   for (const d of docs) {
     byId.set(d.id, d);
@@ -483,6 +538,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     sumLen.meta += d.fieldLen.meta;
     sumLen.enrichment += d.fieldLen.enrichment;
     sumLen.articleContent += d.fieldLen.articleContent;
+    sumLen.webpageContent += d.fieldLen.webpageContent;
 
     const seen = new Set<string>();
     for (const tfMap of Object.values(d.fieldTf)) {
@@ -507,6 +563,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       meta: Math.max(1, sumLen.meta / n),
       enrichment: Math.max(1, sumLen.enrichment / n),
       articleContent: Math.max(1, sumLen.articleContent / n),
+      webpageContent: Math.max(1, sumLen.webpageContent / n),
     },
     mtimeMs,
     enrichKey,
@@ -637,9 +694,12 @@ export interface SearchParams {
   dateFrom?: string;
   dateTo?: string;
   dateField?: "bookmarked" | "posted";
-  matchMode?: "bm25" | "all";
+  matchMode?: "bm25" | "hybrid" | "all";
   limit?: number;
   offset?: number;
+  aliasExpansions?: string[];
+  feedbackByTweet?: Map<string, FeedbackAdjustment>;
+  providerOverride?: EmbeddingProvider;
 }
 
 export interface SearchHitItem {
@@ -652,14 +712,18 @@ export interface SearchHitItem {
   topics: string[];
   isArticle: boolean;
   hasArticleContent: boolean;
+  hasWebpageContent: boolean;
   hasQuotedTweet: boolean;
   articleTitle?: string;
+  webpageTitle?: string;
   score: number;
   matchedFields: string[];
   matchedTerms: string[];
   snippet: string;
   articleSnippet?: string;
+  webpageSnippet?: string;
   quotedSnippet?: string;
+  feedbackMultiplier?: number;
   links: string[];
   engagement: KnowledgeDoc["engagement"];
 }
@@ -671,10 +735,29 @@ export interface SearchResultPayload {
   hasMore: boolean;
   nextOffset?: number;
   queryTerms: string[];
+  expandedTerms?: string[];
+  retrievalMode?: "bm25" | "hybrid_rrf" | "bm25_fallback" | "all" | "filter_only";
+  feedbackAdjustedIds?: string[];
   items: SearchHitItem[];
 }
 
-export function searchKnowledge(params: SearchParams): SearchResultPayload {
+interface InternalRankedHit {
+  doc: KnowledgeDoc;
+  score: number;
+  matchedFields: string[];
+  matchedTerms: string[];
+  feedbackMultiplier?: number;
+}
+
+function runLexicalSearchInternal(params: SearchParams): {
+  index: KnowledgeIndex;
+  pq: ParsedSearchQuery;
+  queryTerms: string[];
+  expandedTerms: string[];
+  eligibleDocIds: Set<string>;
+  hits: InternalRankedHit[];
+  feedbackAdjustedIds: string[];
+} {
   const index = getKnowledgeIndex();
   const pq = parseSearchQuery(params.query || "");
 
@@ -684,33 +767,114 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
   const topicFilter = (params.topic || "").trim().toLowerCase();
   const dateField = params.dateField === "posted" ? "posted" : "bookmarked";
   const matchMode = params.matchMode === "all" ? "all" : "bm25";
-  const limit = Math.min(30, Math.max(1, params.limit ?? 10));
-  const offset = Math.max(0, params.offset ?? 0);
 
-  // Extract unique query terms (deduped)
   const rawTokens = tokenizeText(pq.freeText, true);
-  // Keep primary words ahead of bigrams, deduped
   const queryTerms = Array.from(new Set(rawTokens));
-  // Fallback: if stopwords stripped everything, use raw lowercased non-empty words
   if (queryTerms.length === 0 && pq.freeText.trim()) {
     for (const part of pq.freeText.toLowerCase().split(/\s+/).filter(Boolean)) {
       if (!queryTerms.includes(part)) queryTerms.push(part);
     }
   }
 
+  // 1-hop synonym expansions (NEVER applied in matchMode='all')
+  const queryTermSet = new Set(queryTerms);
+  const expandedTerms: string[] = [];
+  if (matchMode !== "all" && params.aliasExpansions?.length) {
+    for (const phrase of params.aliasExpansions.slice(0, 3)) {
+      const expTokens = tokenizeText(phrase.toLowerCase(), true);
+      if (expTokens.length === 0) {
+        for (const p of phrase.toLowerCase().split(/\s+/).filter(Boolean)) {
+          if (!queryTermSet.has(p) && !expandedTerms.includes(p)) expandedTerms.push(p);
+        }
+      } else {
+        for (const t of expTokens) {
+          if (!queryTermSet.has(t) && !expandedTerms.includes(t)) expandedTerms.push(t);
+        }
+      }
+    }
+  }
+
+  const allScoringTerms = [...queryTerms, ...expandedTerms];
   const N = Math.max(1, index.docs.length);
   const idfMap = new Map<string, number>();
-  for (const t of queryTerms) {
+  for (const t of allScoringTerms) {
     const dfVal = index.df.get(t) || 0;
     idfMap.set(t, Math.log(1 + (N - dfVal + 0.5) / (dfVal + 0.5)));
   }
 
-  const hits: {
-    doc: KnowledgeDoc;
-    score: number;
-    matchedFields: string[];
-    matchedTerms: string[];
-  }[] = [];
+  const eligibleDocIds = new Set<string>();
+  const hits: InternalRankedHit[] = [];
+  const feedbackAdjustedIds: string[] = [];
+
+  const scoreSingleTerm = (doc: KnowledgeDoc, term: string, idf: number, matchedFields: Set<string>): number => {
+    let termScore = 0;
+
+    const tfTitle = doc.fieldTf.articleTitle.get(term) || 0;
+    if (tfTitle > 0) {
+      termScore += 4.0 * bm25Field(tfTitle, doc.fieldLen.articleTitle, index.avgLen.articleTitle, idf);
+      matchedFields.add("article_title");
+    }
+
+    const tfText = doc.fieldTf.text.get(term) || 0;
+    if (tfText > 0) {
+      termScore += 3.0 * bm25Field(tfText, doc.fieldLen.text, index.avgLen.text, idf);
+      matchedFields.add("text");
+    }
+
+    const tfQuoted = doc.fieldTf.quoted.get(term) || 0;
+    if (tfQuoted > 0) {
+      termScore += 2.4 * bm25Field(tfQuoted, doc.fieldLen.quoted, index.avgLen.quoted, idf);
+      matchedFields.add("quoted_tweet");
+    }
+
+    const tfMeta = doc.fieldTf.meta.get(term) || 0;
+    if (tfMeta > 0) {
+      termScore += 1.8 * bm25Field(tfMeta, doc.fieldLen.meta, index.avgLen.meta, idf);
+      matchedFields.add("meta");
+    }
+
+    const tfEnrich = doc.fieldTf.enrichment.get(term) || 0;
+    if (tfEnrich > 0) {
+      termScore += 2.0 * bm25Field(tfEnrich, doc.fieldLen.enrichment, index.avgLen.enrichment, idf);
+      matchedFields.add("enrichment");
+    }
+
+    const tfArt = doc.fieldTf.articleContent.get(term) || 0;
+    if (tfArt > 0) {
+      termScore += 1.6 * bm25Field(tfArt, doc.fieldLen.articleContent, index.avgLen.articleContent, idf);
+      matchedFields.add("article");
+    }
+
+    const tfWeb = doc.fieldTf.webpageContent.get(term) || 0;
+    if (tfWeb > 0) {
+      termScore += 1.6 * bm25Field(tfWeb, doc.fieldLen.webpageContent, index.avgLen.webpageContent, idf);
+      matchedFields.add("webpage");
+    }
+
+    if (termScore === 0 && term.length >= 2) {
+      if (doc.articleTitleLower.includes(term)) {
+        termScore += 3.0 * idf;
+        matchedFields.add("article_title");
+      } else if (doc.textLower.includes(term)) {
+        termScore += 2.2 * idf;
+        matchedFields.add("text");
+      } else if (doc.quotedLower.includes(term)) {
+        termScore += 1.8 * idf;
+        matchedFields.add("quoted_tweet");
+      } else if (doc.articleContentLower.includes(term)) {
+        termScore += 1.2 * idf;
+        matchedFields.add("article");
+      } else if (doc.webpageTitleLower.includes(term) || doc.webpageContentLower.includes(term)) {
+        termScore += 1.2 * idf;
+        matchedFields.add("webpage");
+      } else if (doc.authorLower.includes(term) || doc.linksLower.includes(term)) {
+        termScore += 1.2 * idf;
+        matchedFields.add("meta");
+      }
+    }
+
+    return termScore;
+  };
 
   for (const doc of index.docs) {
     if (effectiveType !== "all" && !matchesType(doc, effectiveType)) continue;
@@ -723,7 +887,6 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
       if (params.dateTo && d > params.dateTo) continue;
     }
 
-    // Strict inline filters from query string
     let failed = false;
     for (const a of pq.authors) {
       if (!doc.authorLower.includes(a)) {
@@ -779,6 +942,8 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
         doc.quotedLower.includes(ex) ||
         doc.articleTitleLower.includes(ex) ||
         doc.articleContentLower.includes(ex) ||
+        doc.webpageTitleLower.includes(ex) ||
+        doc.webpageContentLower.includes(ex) ||
         doc.previewTextLower.includes(ex) ||
         doc.ocrTextLower.includes(ex) ||
         doc.authorLower.includes(ex)
@@ -789,13 +954,14 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
     }
     if (failed) continue;
 
-    // Exact quoted phrases must match somewhere in the document
     for (const ph of pq.phrases) {
       const hasPh =
         doc.textLower.includes(ph) ||
         doc.quotedLower.includes(ph) ||
         doc.articleTitleLower.includes(ph) ||
         doc.articleContentLower.includes(ph) ||
+        doc.webpageTitleLower.includes(ph) ||
+        doc.webpageContentLower.includes(ph) ||
         doc.previewTextLower.includes(ph) ||
         doc.ocrTextLower.includes(ph);
       if (!hasPh) {
@@ -805,107 +971,76 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
     }
     if (failed) continue;
 
-    // If no free-text terms, filter-only search succeeds sorted by recency
+    // Document passed ALL hard filters, phrases, and exclusions
+    eligibleDocIds.add(doc.id);
+
     if (queryTerms.length === 0) {
       hits.push({ doc, score: 1, matchedFields: [], matchedTerms: [] });
       continue;
     }
 
-    let score = 0;
+    let literalScore = 0;
+    let expandedScore = 0;
     const matchedFields = new Set<string>();
-    const matchedTerms: string[] = [];
+    const matchedLiteralTerms: string[] = [];
+    const matchedExpandedTerms: string[] = [];
 
     for (const term of queryTerms) {
       const idf = idfMap.get(term) || 1;
-      let termScore = 0;
-
-      const tfTitle = doc.fieldTf.articleTitle.get(term) || 0;
-      if (tfTitle > 0) {
-        termScore += 4.0 * bm25Field(tfTitle, doc.fieldLen.articleTitle, index.avgLen.articleTitle, idf);
-        matchedFields.add("article_title");
-      }
-
-      const tfText = doc.fieldTf.text.get(term) || 0;
-      if (tfText > 0) {
-        termScore += 3.0 * bm25Field(tfText, doc.fieldLen.text, index.avgLen.text, idf);
-        matchedFields.add("text");
-      }
-
-      const tfQuoted = doc.fieldTf.quoted.get(term) || 0;
-      if (tfQuoted > 0) {
-        termScore += 2.4 * bm25Field(tfQuoted, doc.fieldLen.quoted, index.avgLen.quoted, idf);
-        matchedFields.add("quoted_tweet");
-      }
-
-      const tfMeta = doc.fieldTf.meta.get(term) || 0;
-      if (tfMeta > 0) {
-        termScore += 1.8 * bm25Field(tfMeta, doc.fieldLen.meta, index.avgLen.meta, idf);
-        matchedFields.add("meta");
-      }
-
-      const tfEnrich = doc.fieldTf.enrichment.get(term) || 0;
-      if (tfEnrich > 0) {
-        termScore += 2.0 * bm25Field(tfEnrich, doc.fieldLen.enrichment, index.avgLen.enrichment, idf);
-        matchedFields.add("enrichment");
-      }
-
-      const tfArt = doc.fieldTf.articleContent.get(term) || 0;
-      if (tfArt > 0) {
-        termScore +=
-          1.6 * bm25Field(tfArt, doc.fieldLen.articleContent, index.avgLen.articleContent, idf);
-        matchedFields.add("article");
-      }
-
-      // Substring fallback for partial ASCII/compound matches (e.g. "openclaw" vs "openclawd")
-      if (termScore === 0 && term.length >= 2) {
-        if (doc.articleTitleLower.includes(term)) {
-          termScore += 3.0 * idf;
-          matchedFields.add("article_title");
-        } else if (doc.textLower.includes(term)) {
-          termScore += 2.2 * idf;
-          matchedFields.add("text");
-        } else if (doc.quotedLower.includes(term)) {
-          termScore += 1.8 * idf;
-          matchedFields.add("quoted_tweet");
-        } else if (doc.articleContentLower.includes(term)) {
-          termScore += 1.2 * idf;
-          matchedFields.add("article");
-        } else if (doc.authorLower.includes(term) || doc.linksLower.includes(term)) {
-          termScore += 1.2 * idf;
-          matchedFields.add("meta");
-        }
-      }
-
-      if (termScore > 0) {
-        score += termScore;
-        matchedTerms.push(term);
+      const ts = scoreSingleTerm(doc, term, idf, matchedFields);
+      if (ts > 0) {
+        literalScore += ts;
+        matchedLiteralTerms.push(term);
       }
     }
 
-    if (matchedTerms.length === 0) continue;
-    if (matchMode === "all" && matchedTerms.length < queryTerms.length) continue;
+    for (const expTerm of expandedTerms) {
+      const idf = idfMap.get(expTerm) || 1;
+      const ts = scoreSingleTerm(doc, expTerm, idf, matchedFields);
+      if (ts > 0) {
+        expandedScore += 0.85 * ts;
+        matchedExpandedTerms.push(expTerm);
+      }
+    }
 
-    // Multi-term coverage boost: strongly prefer docs covering more of the user's concepts
-    const coverage = matchedTerms.length / queryTerms.length;
-    score *= 0.4 + 0.6 * Math.pow(coverage, 1.3);
+    if (matchedLiteralTerms.length === 0 && matchedExpandedTerms.length === 0) continue;
+    if (matchMode === "all" && matchedLiteralTerms.length < queryTerms.length) continue;
 
-    // Exact phrase bonus
+    let score = literalScore + expandedScore;
+    if (matchedLiteralTerms.length > 0) {
+      const coverage = matchedLiteralTerms.length / Math.max(1, queryTerms.length);
+      score *= 0.4 + 0.6 * Math.pow(coverage, 1.3);
+    } else {
+      // Matched strictly via 1-hop synonym alias bridging
+      const expCov = matchedExpandedTerms.length / Math.max(1, expandedTerms.length);
+      score *= 0.45 + 0.45 * Math.pow(expCov, 1.1);
+    }
+
     for (const ph of pq.phrases) {
       if (doc.articleTitleLower.includes(ph) || doc.textLower.includes(ph)) {
         score += 4.0;
-      } else if (doc.articleContentLower.includes(ph)) {
+      } else if (doc.articleContentLower.includes(ph) || doc.webpageContentLower.includes(ph)) {
         score += 2.0;
       }
     }
 
-    // Subtle engagement signal as tie-breaker
     score += 0.08 * Math.log10(doc.engagement.likes + doc.engagement.bookmarks + 1);
+
+    // Bounded intent-scoped feedback multiplier (never promotes 0-score documents)
+    let feedbackMultiplier: number | undefined;
+    const fb = params.feedbackByTweet?.get(doc.id);
+    if (fb && score > 0 && fb.multiplier !== 1) {
+      score *= fb.multiplier;
+      feedbackMultiplier = Math.round(fb.multiplier * 1000) / 1000;
+      feedbackAdjustedIds.push(doc.id);
+    }
 
     hits.push({
       doc,
       score: Math.round(score * 100) / 100,
       matchedFields: Array.from(matchedFields),
-      matchedTerms,
+      matchedTerms: [...matchedLiteralTerms, ...matchedExpandedTerms],
+      ...(feedbackMultiplier !== undefined ? { feedbackMultiplier } : {}),
     });
   }
 
@@ -913,44 +1048,75 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
     hits.sort((a, b) => b.score - a.score || b.doc._bmMs - a.doc._bmMs);
   }
 
+  return {
+    index,
+    pq,
+    queryTerms,
+    expandedTerms,
+    eligibleDocIds,
+    hits,
+    feedbackAdjustedIds,
+  };
+}
+
+function formatSearchResultsPage(
+  hits: InternalRankedHit[],
+  pq: ParsedSearchQuery,
+  queryTerms: string[],
+  expandedTerms: string[],
+  limit: number,
+  offset: number,
+  retrievalMode: SearchResultPayload["retrievalMode"],
+  feedbackAdjustedIds: string[]
+): SearchResultPayload {
   const total = hits.length;
   const pageHits = hits.slice(offset, offset + limit);
-  const highlightLookup = [...pq.phrases, ...queryTerms];
+  const highlightLookup = [...pq.phrases, ...queryTerms, ...expandedTerms];
 
-  const items: SearchHitItem[] = pageHits.map(({ doc, score, matchedFields, matchedTerms }) => {
-    const snippet = extractExcerpt(doc.text, highlightLookup, 260);
-    const articleSnippet =
-      doc.articleContent &&
-      (matchedFields.includes("article") || matchedFields.includes("article_title") || doc.text.length < 80)
-        ? extractExcerpt(doc.articleContent, highlightLookup, 320)
-        : undefined;
-    const quotedSnippet =
-      doc.quotedTweet?.text && matchedFields.includes("quoted_tweet")
-        ? extractExcerpt(doc.quotedTweet.text, highlightLookup, 220)
-        : undefined;
+  const items: SearchHitItem[] = pageHits.map(
+    ({ doc, score, matchedFields, matchedTerms, feedbackMultiplier }) => {
+      const snippet = extractExcerpt(doc.text, highlightLookup, 260);
+      const articleSnippet =
+        doc.articleContent &&
+        (matchedFields.includes("article") || matchedFields.includes("article_title") || doc.text.length < 80)
+          ? extractExcerpt(doc.articleContent, highlightLookup, 320)
+          : undefined;
+      const webpageSnippet =
+        doc.webpageContent && matchedFields.includes("webpage")
+          ? extractExcerpt(doc.webpageContent, highlightLookup, 280)
+          : undefined;
+      const quotedSnippet =
+        doc.quotedTweet?.text && matchedFields.includes("quoted_tweet")
+          ? extractExcerpt(doc.quotedTweet.text, highlightLookup, 220)
+          : undefined;
 
-    return {
-      id: doc.id,
-      url: doc.url,
-      authorHandle: doc.authorHandle,
-      authorName: doc.authorName,
-      bookmarkedDate: doc.bookmarkedDate,
-      postedDate: doc.postedDate,
-      topics: doc.topics,
-      isArticle: doc.isArticle,
-      hasArticleContent: Boolean(doc.articleContent),
-      hasQuotedTweet: Boolean(doc.quotedTweet?.text),
-      ...(doc.articleTitle ? { articleTitle: doc.articleTitle } : {}),
-      score,
-      matchedFields,
-      matchedTerms,
-      snippet,
-      ...(articleSnippet ? { articleSnippet } : {}),
-      ...(quotedSnippet ? { quotedSnippet } : {}),
-      links: doc.links.filter((l) => !l.includes("/i/article/")).slice(0, 5),
-      engagement: doc.engagement,
-    };
-  });
+      return {
+        id: doc.id,
+        url: doc.url,
+        authorHandle: doc.authorHandle,
+        authorName: doc.authorName,
+        bookmarkedDate: doc.bookmarkedDate,
+        postedDate: doc.postedDate,
+        topics: doc.topics,
+        isArticle: doc.isArticle,
+        hasArticleContent: Boolean(doc.articleContent),
+        hasWebpageContent: Boolean(doc.webpageContent),
+        hasQuotedTweet: Boolean(doc.quotedTweet?.text),
+        ...(doc.articleTitle ? { articleTitle: doc.articleTitle } : {}),
+        ...(doc.webpageTitle ? { webpageTitle: doc.webpageTitle } : {}),
+        score,
+        matchedFields,
+        matchedTerms,
+        snippet,
+        ...(articleSnippet ? { articleSnippet } : {}),
+        ...(webpageSnippet ? { webpageSnippet } : {}),
+        ...(quotedSnippet ? { quotedSnippet } : {}),
+        ...(feedbackMultiplier !== undefined ? { feedbackMultiplier } : {}),
+        links: doc.links.filter((l) => !l.includes("/i/article/")).slice(0, 5),
+        engagement: doc.engagement,
+      };
+    }
+  );
 
   const hasMore = offset + items.length < total;
   return {
@@ -960,8 +1126,145 @@ export function searchKnowledge(params: SearchParams): SearchResultPayload {
     hasMore,
     ...(hasMore ? { nextOffset: offset + items.length } : {}),
     queryTerms,
+    ...(expandedTerms.length > 0 ? { expandedTerms } : {}),
+    retrievalMode,
+    ...(feedbackAdjustedIds.length > 0 ? { feedbackAdjustedIds } : {}),
     items,
   };
+}
+
+export function searchKnowledge(params: SearchParams): SearchResultPayload {
+  const limit = Math.min(30, Math.max(1, params.limit ?? 10));
+  const offset = Math.max(0, params.offset ?? 0);
+  const lex = runLexicalSearchInternal(params);
+  const mode: SearchResultPayload["retrievalMode"] =
+    lex.queryTerms.length === 0 ? "filter_only" : params.matchMode === "all" ? "all" : "bm25";
+  return formatSearchResultsPage(
+    lex.hits,
+    lex.pq,
+    lex.queryTerms,
+    lex.expandedTerms,
+    limit,
+    offset,
+    mode,
+    lex.feedbackAdjustedIds
+  );
+}
+
+/**
+ * Async search supporting BM25 + Vector Cosine RRF (`matchMode: "hybrid"`),
+ * seamlessly degrading to pure BM25 whenever embeddings are unconfigured or offline.
+ */
+export async function searchKnowledgeAsync(params: SearchParams): Promise<SearchResultPayload> {
+  const limit = Math.min(30, Math.max(1, params.limit ?? 10));
+  const offset = Math.max(0, params.offset ?? 0);
+  const lex = runLexicalSearchInternal(params);
+
+  const effectiveMode =
+    params.matchMode ||
+    ((process.env.X_DEFAULT_MATCH_MODE || "").trim().toLowerCase() === "hybrid" ? "hybrid" : "bm25");
+
+  if (effectiveMode !== "hybrid" || lex.queryTerms.length === 0) {
+    const mode: SearchResultPayload["retrievalMode"] =
+      lex.queryTerms.length === 0 ? "filter_only" : effectiveMode === "all" ? "all" : "bm25";
+    return formatSearchResultsPage(
+      lex.hits,
+      lex.pq,
+      lex.queryTerms,
+      lex.expandedTerms,
+      limit,
+      offset,
+      mode,
+      lex.feedbackAdjustedIds
+    );
+  }
+
+  // Note: ONLY raw freeText (never private learned aliases) is sent to the embedding provider
+  const sem = await searchSemanticRankings(lex.pq.freeText, {
+    allowedTweetIds: lex.eligibleDocIds,
+    topK: 100,
+    providerOverride: params.providerOverride,
+  });
+
+  if (!sem.available || sem.ranked.length === 0) {
+    return formatSearchResultsPage(
+      lex.hits,
+      lex.pq,
+      lex.queryTerms,
+      lex.expandedTerms,
+      limit,
+      offset,
+      sem.available ? "hybrid_rrf" : "bm25_fallback",
+      lex.feedbackAdjustedIds
+    );
+  }
+
+  const RRF_K = 60;
+  const bm25RankById = new Map<string, { rank: number; hit: InternalRankedHit }>();
+  lex.hits.forEach((h, idx) => {
+    bm25RankById.set(h.doc.id, { rank: idx + 1, hit: h });
+  });
+
+  const vecRankById = new Map<string, { rank: number; similarity: number; sourceKind: string }>();
+  sem.ranked.forEach((r, idx) => {
+    vecRankById.set(r.tweetId, { rank: idx + 1, similarity: r.similarity, sourceKind: r.sourceKind });
+  });
+
+  const unionIds = new Set<string>([...bm25RankById.keys(), ...vecRankById.keys()]);
+  const fusedHits: InternalRankedHit[] = [];
+  const fusedFeedbackIds = new Set<string>(lex.feedbackAdjustedIds);
+
+  for (const tid of unionIds) {
+    const doc = lex.index.byId.get(tid);
+    if (!doc) continue;
+
+    const bm = bm25RankById.get(tid);
+    const vc = vecRankById.get(tid);
+
+    let rrfScore = 0;
+    if (bm) rrfScore += 1.0 / (RRF_K + bm.rank);
+    if (vc) rrfScore += 1.0 / (RRF_K + vc.rank);
+
+    // Scale RRF (~0.01..0.033) to readable ~10..33 range with tiny engagement tie-breaker
+    let displayScore = rrfScore * 1000 + 0.02 * Math.log10(doc.engagement.likes + doc.engagement.bookmarks + 1);
+
+    let feedbackMultiplier: number | undefined;
+    const fb = params.feedbackByTweet?.get(tid);
+    if (fb && fb.multiplier !== 1) {
+      displayScore *= fb.multiplier;
+      feedbackMultiplier = Math.round(fb.multiplier * 1000) / 1000;
+      fusedFeedbackIds.add(tid);
+    }
+
+    const fields = new Set<string>(bm?.hit.matchedFields || []);
+    if (vc) {
+      fields.add("semantic");
+      if (vc.sourceKind === "webpage") fields.add("webpage");
+      else if (vc.sourceKind === "article") fields.add("article");
+      else if (vc.sourceKind === "quoted") fields.add("quoted_tweet");
+    }
+
+    fusedHits.push({
+      doc,
+      score: Math.round(displayScore * 100) / 100,
+      matchedFields: Array.from(fields),
+      matchedTerms: bm?.hit.matchedTerms || [],
+      ...(feedbackMultiplier !== undefined ? { feedbackMultiplier } : {}),
+    });
+  }
+
+  fusedHits.sort((a, b) => b.score - a.score || b.doc._bmMs - a.doc._bmMs);
+
+  return formatSearchResultsPage(
+    fusedHits,
+    lex.pq,
+    lex.queryTerms,
+    lex.expandedTerms,
+    limit,
+    offset,
+    "hybrid_rrf",
+    Array.from(fusedFeedbackIds)
+  );
 }
 
 export interface BrowseParams {
@@ -1055,6 +1358,11 @@ export interface BookmarkDetailItem {
   articleContent?: string;
   articleTotalLength?: number;
   articleTruncated?: boolean;
+  webpageTitle?: string;
+  webpageUrl?: string;
+  webpageContent?: string;
+  webpageTotalLength?: number;
+  webpageTruncated?: boolean;
   previewText?: string;
   ocrText?: string;
   links: string[];
@@ -1063,12 +1371,22 @@ export interface BookmarkDetailItem {
 
 export function getBookmarkDetails(
   ids: string[],
-  options: { includeArticle?: boolean; articleOffset?: number; maxArticleChars?: number } = {}
+  options: {
+    includeArticle?: boolean;
+    articleOffset?: number;
+    maxArticleChars?: number;
+    includeWebpage?: boolean;
+    webpageOffset?: number;
+    maxWebpageChars?: number;
+  } = {}
 ): { found: BookmarkDetailItem[]; notFound: string[] } {
   const index = getKnowledgeIndex();
   const includeArticle = options.includeArticle ?? true;
   const articleOffset = Math.max(0, options.articleOffset ?? 0);
   const maxArticleChars = Math.min(30_000, Math.max(500, options.maxArticleChars ?? 8_000));
+  const includeWebpage = options.includeWebpage ?? true;
+  const webpageOffset = Math.max(0, options.webpageOffset ?? 0);
+  const maxWebpageChars = Math.min(30_000, Math.max(500, options.maxWebpageChars ?? 8_000));
 
   const found: BookmarkDetailItem[] = [];
   const notFound: string[] = [];
@@ -1087,6 +1405,14 @@ export function getBookmarkDetails(
       const slice = doc.articleContent.slice(articleOffset, articleOffset + maxArticleChars);
       articleSlice = slice;
       articleTruncated = articleOffset + maxArticleChars < doc.articleContent.length;
+    }
+
+    let webpageSlice: string | undefined;
+    let webpageTruncated = false;
+    if (includeWebpage && doc.webpageContent) {
+      const slice = doc.webpageContent.slice(webpageOffset, webpageOffset + maxWebpageChars);
+      webpageSlice = slice;
+      webpageTruncated = webpageOffset + maxWebpageChars < doc.webpageContent.length;
     }
 
     found.push({
@@ -1111,6 +1437,15 @@ export function getBookmarkDetails(
             articleTruncated,
           }
         : {}),
+      ...(doc.webpageTitle ? { webpageTitle: doc.webpageTitle } : {}),
+      ...(doc.webpageUrl ? { webpageUrl: doc.webpageUrl } : {}),
+      ...(webpageSlice !== undefined
+        ? {
+            webpageContent: webpageSlice,
+            webpageTotalLength: doc.webpageContent.length,
+            webpageTruncated,
+          }
+        : {}),
       ...(doc.previewText ? { previewText: doc.previewText } : {}),
       ...(doc.ocrText ? { ocrText: doc.ocrText } : {}),
       links: doc.links,
@@ -1130,11 +1465,15 @@ export function getKnowledgeOverview() {
   const domainCounts = new Map<string, number>();
   let articlesTotal = 0;
   let articlesCached = 0;
+  let webpagesCached = 0;
+  let externalLinksTotal = 0;
   let quotedCount = 0;
 
   for (const doc of index.docs) {
     if (doc.isArticle) articlesTotal++;
     if (doc.articleContent) articlesCached++;
+    if (doc.hasExternalLink) externalLinksTotal++;
+    if (doc.webpageContent) webpagesCached++;
     if (doc.quotedTweet?.text) quotedCount++;
 
     for (const t of doc.topics) {
@@ -1170,11 +1509,16 @@ export function getKnowledgeOverview() {
   const newest = index.docs[0];
   const oldest = index.docs[index.docs.length - 1];
 
+  const embeddings = getEmbeddingStats();
+
   return {
     totalBookmarks: index.docs.length,
     articlesTotal,
     articlesCached,
+    externalLinksTotal,
+    webpagesCached,
     quotedTweetsIndexed: quotedCount,
+    embeddings,
     dateRange: {
       newestBookmarkedDate: newest?.bookmarkedDate || null,
       oldestBookmarkedDate: oldest?.bookmarkedDate || null,

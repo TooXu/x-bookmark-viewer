@@ -4,10 +4,11 @@ import os from "os";
 import path from "path";
 import { DatabaseSync } from "node:sqlite";
 
-const LATEST_SCHEMA_VERSION = 2;
+const LATEST_SCHEMA_VERSION = 3;
 const DEFAULT_RETENTION_DAYS = 30;
 const ID_RE = /^[A-Za-z0-9_-]{1,96}$/;
 const PROJECT_SCOPE_RE = /^project:[A-Za-z0-9_-]{1,80}$/;
+const INTENT_RE = /^(\*|[a-z0-9][a-z0-9_:-]{0,63})$/;
 
 export type StoreErrorCode =
   | "INVALID_INPUT"
@@ -78,6 +79,23 @@ export type EvidenceState = "unverified" | "partially_supported" | "supported" |
 export type PracticeState = "untested" | "succeeded" | "failed";
 export type SourceKind = "bookmark" | "user" | "discussion" | "experiment" | "external" | "inference";
 export type LearnDelta = "create" | "extend" | "supersede" | "no_change";
+export type AliasRelation = "synonym" | "related" | "remedy";
+export type FeedbackDirection = "positive" | "negative";
+
+export interface AliasInput {
+  intent?: string;
+  term: string;
+  expansion: string;
+  relation: AliasRelation;
+}
+
+export interface FeedbackInput {
+  intent: string;
+  tweet_id: string;
+  direction: FeedbackDirection;
+  reason: string;
+  signal_id?: string;
+}
 
 export interface TurnInput {
   interaction_id?: string;
@@ -164,7 +182,7 @@ export interface ToolTraceReceipt {
 }
 
 export interface LearnRequest {
-  action: "record" | "commit" | "undo";
+  action: "record" | "commit" | "feedback" | "undo";
   request_id: string;
   session_id?: string;
   discussion_id?: string;
@@ -178,6 +196,8 @@ export interface LearnRequest {
   knowledge_id?: string;
   expected_version?: number;
   entry?: EntryInput;
+  aliases?: AliasInput[];
+  feedback?: FeedbackInput[];
   target_event_id?: string;
 }
 
@@ -193,6 +213,8 @@ export interface LearnReceipt {
     entries: number;
     sources: number;
     turns: number;
+    aliases?: number;
+    feedback?: number;
   };
 }
 
@@ -522,6 +544,93 @@ function runMigrations(db: DatabaseSync): void {
       db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
         2,
         "002_interaction_learning_p0",
+        nowIso()
+      );
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  if (currentVersion < 3) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS query_aliases (
+          alias_id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          intent TEXT NOT NULL DEFAULT '*',
+          term TEXT NOT NULL,
+          term_norm TEXT NOT NULL,
+          expansion TEXT NOT NULL,
+          expansion_norm TEXT NOT NULL,
+          relation TEXT NOT NULL,
+          head_event_id TEXT NOT NULL REFERENCES learning_events(learning_event_id),
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_aliases_scope_intent
+          ON query_aliases (scope, deleted_at, intent);
+        CREATE INDEX IF NOT EXISTS idx_aliases_term
+          ON query_aliases (scope, term_norm);
+
+        CREATE TABLE IF NOT EXISTS retrieval_feedback (
+          feedback_id TEXT PRIMARY KEY,
+          scope TEXT NOT NULL,
+          intent TEXT NOT NULL,
+          tweet_id TEXT NOT NULL,
+          direction TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          signal_id TEXT NOT NULL,
+          learning_event_id TEXT NOT NULL REFERENCES learning_events(learning_event_id),
+          created_at TEXT NOT NULL,
+          deleted_at TEXT NULL,
+          UNIQUE (learning_event_id, intent, tweet_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_feedback_scope_intent
+          ON retrieval_feedback (scope, intent, deleted_at, tweet_id);
+
+        CREATE TABLE IF NOT EXISTS webpage_archives (
+          url_hash TEXT PRIMARY KEY,
+          url TEXT NOT NULL,
+          title TEXT NOT NULL DEFAULT '',
+          site_name TEXT NOT NULL DEFAULT '',
+          status TEXT NOT NULL,
+          content_chars INTEGER NOT NULL DEFAULT 0,
+          error_message TEXT NULL,
+          fetched_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_webpage_status ON webpage_archives (status, fetched_at);
+
+        CREATE TABLE IF NOT EXISTS knowledge_chunks (
+          chunk_id TEXT PRIMARY KEY,
+          tweet_id TEXT NOT NULL,
+          source_kind TEXT NOT NULL,
+          chunk_index INTEGER NOT NULL DEFAULT 0,
+          content_hash TEXT NOT NULL,
+          text_excerpt TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_chunks_tweet ON knowledge_chunks (tweet_id);
+
+        CREATE TABLE IF NOT EXISTS chunk_embeddings (
+          chunk_id TEXT PRIMARY KEY REFERENCES knowledge_chunks(chunk_id) ON DELETE CASCADE,
+          model TEXT NOT NULL,
+          dims INTEGER NOT NULL,
+          vector BLOB NOT NULL,
+          created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_embeddings_model ON chunk_embeddings (model);
+      `);
+      db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
+        3,
+        "003_direction_b_retrieval",
         nowIso()
       );
       db.exec("COMMIT");
@@ -1087,6 +1196,8 @@ export function executeLearn(
     knowledge_id: req.knowledge_id?.trim() || null,
     expected_version: req.expected_version ?? null,
     entry: req.entry || null,
+    aliases: req.aliases || null,
+    feedback: req.feedback || null,
     target_event_id: req.target_event_id?.trim() || null,
   });
 
@@ -1115,6 +1226,268 @@ export function executeLearn(
       const discussionId = (req.discussion_id || genId("disc")).trim();
       ensureDiscussion(db, discussionId, sessionId, scope, ts);
       const eventId = genId("evt");
+
+      const applyAuxiliaryP1InTx = (
+        turnRows: { interaction_id: string; kind: TurnKind }[],
+        extraVerifiedSignals: Set<string>,
+        priorConsumed: Set<string>,
+        undoneTurnSet: Set<string>
+      ): {
+        prepareAliases: () => number;
+        prepareFeedback: () => number;
+        usedSignals: string[];
+      } => {
+        const aliasInputs = req.aliases || [];
+        const feedbackInputs = req.feedback || [];
+        if (aliasInputs.length > 5) {
+          throw new StoreError("INVALID_INPUT", "单次最多提交 5 条 aliases");
+        }
+        if (feedbackInputs.length > 5) {
+          throw new StoreError("INVALID_INPUT", "单次最多提交 5 条 feedback");
+        }
+
+        const verifyOneSignal = (sigId: string, allowedKinds: TurnKind[]): string => {
+          const clean = sigId.trim();
+          assertValidId(clean, "signal_id");
+          if (priorConsumed.has(clean)) {
+            throw new StoreError("SIGNAL_REQUIRED", `信号 '${clean}' 已被先前学习请求使用，禁止跨请求重复计权`);
+          }
+          if (undoneTurnSet.has(clean)) {
+            throw new StoreError("SIGNAL_REQUIRED", `信号 '${clean}' 所属记录已被撤销，无法使用`);
+          }
+          const row = db
+            .prepare("SELECT discussion_id, kind, expires_at FROM interaction_logs WHERE interaction_id = ?")
+            .get(clean) as { discussion_id: string | null; kind: string; expires_at: string } | undefined;
+          if (!row || row.discussion_id !== discussionId || !row.kind.startsWith("turn:")) {
+            throw new StoreError("SIGNAL_REQUIRED", `在当前讨论中未找到有效信号 '${clean}'`);
+          }
+          if (row.expires_at < ts) {
+            throw new StoreError("SIGNAL_REQUIRED", `信号 '${clean}' 已过保留期`);
+          }
+          const turnKind = row.kind.slice(5) as TurnKind;
+          if (!allowedKinds.includes(turnKind)) {
+            throw new StoreError(
+              "SIGNAL_REQUIRED",
+              `信号 '${clean}' 类型为 '${turnKind}'，不满足所需的 [${allowedKinds.join(", ")}]`
+            );
+          }
+          return clean;
+        };
+
+        const p1Signals = new Set<string>();
+
+        // Validate aliases up front before writing
+        const validatedAliases: {
+          intent: string;
+          term: string;
+          termNorm: string;
+          expansion: string;
+          expansionNorm: string;
+          relation: AliasRelation;
+        }[] = [];
+        const seenAliasKeys = new Set<string>();
+
+        if (aliasInputs.length > 0) {
+          // Require at least one explicit user signal in this request when teaching aliases
+          if (extraVerifiedSignals.size === 0) {
+            const allowedAliasKinds: TurnKind[] = ["confirmation", "constraint", "objection", "practice"];
+            const candidate = req.confirmation_id?.trim()
+              ? req.confirmation_id.trim()
+              : (req.signal_ids || []).find((s) => s.trim())?.trim();
+            if (candidate) {
+              p1Signals.add(verifyOneSignal(candidate, allowedAliasKinds));
+            } else {
+              const inTurns = turnRows.filter((t) => allowedAliasKinds.includes(t.kind));
+              if (inTurns.length === 1) {
+                p1Signals.add(verifyOneSignal(inTurns[0].interaction_id, allowedAliasKinds));
+              } else {
+                throw new StoreError(
+                  "SIGNAL_REQUIRED",
+                  "写入词汇映射 (aliases) 需要明确的用户信号（如 confirmation / constraint / objection）"
+                );
+              }
+            }
+          }
+
+          for (const a of aliasInputs) {
+            const intent = (a.intent || "*").trim().toLowerCase();
+            if (!INTENT_RE.test(intent)) {
+              throw new StoreError("INVALID_INPUT", `无效的 alias intent '${intent}'（须为 '*' 或小写字母数字短横线）`);
+            }
+            const term = (a.term || "").trim();
+            const expansion = (a.expansion || "").trim();
+            if (!term || charLen(term) > 120 || !expansion || charLen(expansion) > 120) {
+              throw new StoreError("INVALID_INPUT", "alias 的 term 与 expansion 须为 1-120 字符");
+            }
+            if (!["synonym", "related", "remedy"].includes(a.relation)) {
+              throw new StoreError("INVALID_INPUT", `无效的 alias relation '${String(a.relation)}'`);
+            }
+            const termNorm = normalizeForDedup(term);
+            const expansionNorm = normalizeForDedup(expansion);
+            if (termNorm === expansionNorm) {
+              throw new StoreError("INVALID_INPUT", `alias term 与 expansion 不能相同 ('${term}')`);
+            }
+            const dedupKey = `${intent}|${termNorm}|${expansionNorm}|${a.relation}`;
+            if (seenAliasKeys.has(dedupKey)) continue;
+            seenAliasKeys.add(dedupKey);
+            validatedAliases.push({
+              intent,
+              term,
+              termNorm,
+              expansion,
+              expansionNorm,
+              relation: a.relation,
+            });
+          }
+        }
+
+        // Validate feedback up front before writing
+        const validatedFeedback: {
+          intent: string;
+          tweetId: string;
+          direction: FeedbackDirection;
+          reason: string;
+          signalId: string;
+        }[] = [];
+        const seenFbPairs = new Set<string>();
+
+        for (const fb of feedbackInputs) {
+          const intent = (fb.intent || "").trim().toLowerCase();
+          if (!intent || intent === "*" || !INTENT_RE.test(intent)) {
+            throw new StoreError(
+              "INVALID_INPUT",
+              `feedback 必须指定具体的非通配符 intent（如 'agent-memory'），收到 '${fb.intent || ""}'`
+            );
+          }
+          const tweetId = (fb.tweet_id || "").trim();
+          if (!tweetId || !resolveBookmark(tweetId)) {
+            throw new StoreError("SOURCE_NOT_FOUND", `feedback 引用的书签 '${tweetId}' 不存在于书签库`);
+          }
+          if (!["positive", "negative"].includes(fb.direction)) {
+            throw new StoreError("INVALID_INPUT", `无效的 feedback direction '${String(fb.direction)}'`);
+          }
+          const reason = (fb.reason || "").trim();
+          if (!reason || charLen(reason) > 300) {
+            throw new StoreError("INVALID_INPUT", "feedback reason 须为 1-300 字符");
+          }
+          const pairKey = `${intent}|${tweetId}`;
+          if (seenFbPairs.has(pairKey)) {
+            throw new StoreError("INVALID_INPUT", `同一事件同一意图 '${intent}' 下书签 '${tweetId}' 最多提交一次反馈`);
+          }
+          seenFbPairs.add(pairKey);
+
+          const allowedKinds: TurnKind[] =
+            fb.direction === "positive" ? ["confirmation", "practice"] : ["objection", "rejection"];
+          let resolvedSig = fb.signal_id?.trim() || "";
+          if (!resolvedSig) {
+            const matching = turnRows.filter((t) => allowedKinds.includes(t.kind));
+            if (matching.length === 1) {
+              resolvedSig = matching[0].interaction_id;
+            } else if (req.confirmation_id?.trim() && fb.direction === "positive") {
+              resolvedSig = req.confirmation_id.trim();
+            }
+          }
+          if (!resolvedSig) {
+            throw new StoreError(
+              "SIGNAL_REQUIRED",
+              `feedback (${fb.direction}) 需要明确的用户信号 [${allowedKinds.join(" / ")}]（请在 turns 附带或指定 signal_id）`
+            );
+          }
+          const verifiedSig = verifyOneSignal(resolvedSig, allowedKinds);
+          p1Signals.add(verifiedSig);
+          validatedFeedback.push({
+            intent,
+            tweetId,
+            direction: fb.direction,
+            reason,
+            signalId: verifiedSig,
+          });
+        }
+
+        const prepareAliases = (): number => {
+          let count = 0;
+          for (const a of validatedAliases) {
+            const existing = db
+              .prepare(
+                `SELECT alias_id, head_event_id, deleted_at
+                 FROM query_aliases
+                 WHERE scope = ? AND intent = ? AND term_norm = ? AND expansion_norm = ? AND relation = ?`
+              )
+              .get(scope, a.intent, a.termNorm, a.expansionNorm, a.relation) as
+              | { alias_id: string; head_event_id: string; deleted_at: string | null }
+              | undefined;
+
+            if (existing && existing.deleted_at === null) {
+              continue; // Already active in this scope
+            }
+
+            if (existing && existing.deleted_at !== null) {
+              db.prepare(
+                `UPDATE query_aliases
+                 SET term = ?, expansion = ?, head_event_id = ?, updated_at = ?, deleted_at = NULL
+                 WHERE alias_id = ?`
+              ).run(a.term, a.expansion, eventId, ts, existing.alias_id);
+              db.prepare(
+                `INSERT INTO learning_changes
+                 (learning_event_id, object_type, object_id, previous_effective_event_id, before_ref, after_ref, created_at)
+                 VALUES (?, 'query_alias', ?, ?, 'deleted', 'active', ?)`
+              ).run(eventId, existing.alias_id, existing.head_event_id, ts);
+              count++;
+            } else {
+              const aliasId = genId("al");
+              db.prepare(
+                `INSERT INTO query_aliases
+                 (alias_id, scope, intent, term, term_norm, expansion, expansion_norm, relation, head_event_id, created_at, updated_at, deleted_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+              ).run(
+                aliasId,
+                scope,
+                a.intent,
+                a.term,
+                a.termNorm,
+                a.expansion,
+                a.expansionNorm,
+                a.relation,
+                eventId,
+                ts,
+                ts
+              );
+              db.prepare(
+                `INSERT INTO learning_changes
+                 (learning_event_id, object_type, object_id, previous_effective_event_id, before_ref, after_ref, created_at)
+                 VALUES (?, 'query_alias', ?, NULL, NULL, 'active', ?)`
+              ).run(eventId, aliasId, ts);
+              count++;
+            }
+          }
+          return count;
+        };
+
+        const prepareFeedback = (): number => {
+          let count = 0;
+          for (const fb of validatedFeedback) {
+            const fbId = genId("fb");
+            db.prepare(
+              `INSERT INTO retrieval_feedback
+               (feedback_id, scope, intent, tweet_id, direction, reason, signal_id, learning_event_id, created_at, deleted_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
+            ).run(fbId, scope, fb.intent, fb.tweetId, fb.direction, fb.reason, fb.signalId, eventId, ts);
+            db.prepare(
+              `INSERT INTO learning_changes
+               (learning_event_id, object_type, object_id, previous_effective_event_id, before_ref, after_ref, created_at)
+               VALUES (?, 'retrieval_feedback', ?, NULL, NULL, 'active', ?)`
+            ).run(eventId, fbId, ts);
+            count++;
+          }
+          return count;
+        };
+
+        return {
+          prepareAliases,
+          prepareFeedback,
+          usedSignals: Array.from(p1Signals),
+        };
+      };
 
       // === ACTION: RECORD ===
       if (req.action === "record") {
@@ -1356,6 +1729,16 @@ export function executeLearn(
           }
         }
 
+        const p1Plan = applyAuxiliaryP1InTx(
+          insertedTurns.allTurnRows,
+          new Set(verifiedSignalIds),
+          consumed,
+          undoneTurns
+        );
+        for (const s of p1Plan.usedSignals) {
+          if (!verifiedSignalIds.includes(s)) verifiedSignalIds.push(s);
+        }
+
         // Duplicate check on create
         if (delta === "create") {
           const normQ = normalizeForDedup(snapshot.question);
@@ -1469,6 +1852,85 @@ export function executeLearn(
           ts
         );
 
+        const appliedAliases = p1Plan.prepareAliases();
+        const appliedFeedback = p1Plan.prepareFeedback();
+        if (appliedAliases > 0 || appliedFeedback > 0) {
+          receipt.affected.aliases = appliedAliases;
+          receipt.affected.feedback = appliedFeedback;
+          db.prepare("UPDATE learning_events SET receipt_json = ? WHERE learning_event_id = ?").run(
+            JSON.stringify(receipt),
+            eventId
+          );
+        }
+
+        bumpReadVersion(db);
+        db.exec("COMMIT");
+        return receipt;
+      }
+
+      // === ACTION: FEEDBACK (standalone P1 aliases & retrieval_feedback without mutating knowledge_entries) ===
+      if (req.action === "feedback") {
+        if (req.entry || req.delta) {
+          throw new StoreError("INVALID_INPUT", "action='feedback' 不接受 entry 或 delta（主增量为 no_change）");
+        }
+        if ((!req.aliases || req.aliases.length === 0) && (!req.feedback || req.feedback.length === 0)) {
+          throw new StoreError("INVALID_INPUT", "action='feedback' 至少需要提供 aliases 或 feedback 之一");
+        }
+
+        const insertedTurns = req.turns?.length
+          ? insertTurnsInTx(db, discussionId, req.turns, ts)
+          : { insertedIds: [] as string[], allTurnRows: [] as { interaction_id: string; kind: TurnKind }[] };
+
+        const consumed = getConsumedSignalIds(db, discussionId);
+        const undoneTurns = getUndoneRecordTurnIds(db, discussionId);
+        const p1Plan = applyAuxiliaryP1InTx(insertedTurns.allTurnRows, new Set(), consumed, undoneTurns);
+
+        const receipt: LearnReceipt = {
+          learning_event_id: eventId,
+          discussion_id: discussionId,
+          knowledge_id: null,
+          version: null,
+          delta: "no_change",
+          replayed: false,
+          affected: {
+            entries: 0,
+            sources: 0,
+            turns: insertedTurns.insertedIds.length,
+            aliases: 0,
+            feedback: 0,
+          },
+        };
+
+        db.prepare(
+          `INSERT INTO learning_events
+           (learning_event_id, request_id, request_fingerprint, discussion_id, action, delta, receipt_json, turn_ids_json, signal_ids_json, undo_of, created_at)
+           VALUES (?, ?, ?, ?, 'feedback', 'no_change', ?, ?, ?, NULL, ?)`
+        ).run(
+          eventId,
+          requestId,
+          fingerprint,
+          discussionId,
+          JSON.stringify(receipt),
+          JSON.stringify(insertedTurns.insertedIds),
+          JSON.stringify(p1Plan.usedSignals),
+          ts
+        );
+
+        if (insertedTurns.insertedIds.length > 0) {
+          db.prepare(
+            `INSERT INTO learning_changes
+             (learning_event_id, object_type, object_id, previous_effective_event_id, before_ref, after_ref, created_at)
+             VALUES (?, 'discussion_turns', ?, NULL, NULL, ?, ?)`
+          ).run(eventId, discussionId, JSON.stringify(insertedTurns.insertedIds), ts);
+        }
+
+        receipt.affected.aliases = p1Plan.prepareAliases();
+        receipt.affected.feedback = p1Plan.prepareFeedback();
+        db.prepare("UPDATE learning_events SET receipt_json = ? WHERE learning_event_id = ?").run(
+          JSON.stringify(receipt),
+          eventId
+        );
+
         bumpReadVersion(db);
         db.exec("COMMIT");
         return receipt;
@@ -1476,8 +1938,8 @@ export function executeLearn(
 
       // === ACTION: UNDO ===
       if (req.action === "undo") {
-        if (req.turns?.length || req.entry) {
-          throw new StoreError("INVALID_INPUT", "action='undo' 不接受 turns 或 entry");
+        if (req.turns?.length || req.entry || req.aliases?.length || req.feedback?.length) {
+          throw new StoreError("INVALID_INPUT", "action='undo' 不接受 turns、entry、aliases 或 feedback");
         }
         const targetEventId = (req.target_event_id || "").trim();
         const reason = (req.reason || "").trim();
@@ -1543,6 +2005,13 @@ export function executeLearn(
             if (!entry || entry.deleted_at !== null || entry.head_event_id !== targetEventId) {
               conflicts.push(entry?.head_event_id || ch.object_id);
             }
+          } else if (ch.object_type === "query_alias") {
+            const al = db
+              .prepare("SELECT head_event_id, deleted_at FROM query_aliases WHERE alias_id = ?")
+              .get(ch.object_id) as { head_event_id: string; deleted_at: string | null } | undefined;
+            if (!al || al.deleted_at !== null || al.head_event_id !== targetEventId) {
+              conflicts.push(al?.head_event_id || ch.object_id);
+            }
           } else if (ch.object_type === "discussion_turns") {
             const turnIds = JSON.parse(target.turn_ids_json) as string[];
             if (turnIds.length > 0) {
@@ -1552,9 +2021,9 @@ export function executeLearn(
                   `SELECT e.learning_event_id, e.signal_ids_json
                    FROM learning_events e
                    LEFT JOIN learning_events u ON u.undo_of = e.learning_event_id
-                   WHERE e.discussion_id = ? AND e.action = 'commit' AND u.learning_event_id IS NULL`
+                   WHERE e.discussion_id = ? AND e.learning_event_id != ? AND e.action IN ('commit', 'feedback') AND u.learning_event_id IS NULL`
                 )
-                .all(target.discussion_id) as { learning_event_id: string; signal_ids_json: string }[];
+                .all(target.discussion_id, targetEventId) as { learning_event_id: string; signal_ids_json: string }[];
               for (const dc of depCommits) {
                 const sigs = JSON.parse(dc.signal_ids_json) as string[];
                 if (sigs.some((s) => turnSet.has(s))) {
@@ -1578,6 +2047,8 @@ export function executeLearn(
         let affectedEntries = 0;
         let affectedSources = 0;
         let affectedTurns = 0;
+        let affectedAliases = 0;
+        let affectedFeedback = 0;
 
         // First insert compensating event row (receipt finalized & updated right after applying compensation)
         db.prepare(
@@ -1667,6 +2138,19 @@ export function executeLearn(
           } else if (ch.object_type === "discussion_turns") {
             const turnIds = JSON.parse(target.turn_ids_json) as string[];
             affectedTurns += turnIds.length;
+          } else if (ch.object_type === "query_alias") {
+            affectedAliases++;
+            db.prepare(
+              `UPDATE query_aliases
+               SET deleted_at = ?, head_event_id = ?, updated_at = ?
+               WHERE alias_id = ?`
+            ).run(ts, ch.previous_effective_event_id || targetEventId, ts, ch.object_id);
+          } else if (ch.object_type === "retrieval_feedback") {
+            affectedFeedback++;
+            db.prepare("UPDATE retrieval_feedback SET deleted_at = ? WHERE feedback_id = ?").run(
+              ts,
+              ch.object_id
+            );
           }
         }
 
@@ -1682,6 +2166,8 @@ export function executeLearn(
             entries: affectedEntries,
             sources: affectedSources,
             turns: affectedTurns,
+            ...(affectedAliases > 0 ? { aliases: affectedAliases } : {}),
+            ...(affectedFeedback > 0 ? { feedback: affectedFeedback } : {}),
           },
         };
 
@@ -2382,8 +2868,501 @@ export function getLearningStats() {
     const traces = (
       db.prepare("SELECT COUNT(*) AS c FROM interaction_logs").get() as { c: number }
     ).c;
-    return { activeEntries, totalEvents, undoneEvents, traces };
+    const activeAliases = (
+      db.prepare("SELECT COUNT(*) AS c FROM query_aliases WHERE deleted_at IS NULL").get() as {
+        c: number;
+      }
+    ).c;
+    const activeFeedback = (
+      db.prepare("SELECT COUNT(*) AS c FROM retrieval_feedback WHERE deleted_at IS NULL").get() as {
+        c: number;
+      }
+    ).c;
+    return { activeEntries, totalEvents, undoneEvents, traces, activeAliases, activeFeedback };
   } catch {
     return null;
+  }
+}
+
+// ============================================================================
+// Direction B: P1 Query Aliases & Retrieval Feedback Resolution (002 FR-011)
+// ============================================================================
+
+export interface PersonalizationOptions {
+  scope?: string;
+  intent?: string;
+  freeText: string;
+  queryTerms: string[];
+  enableAliases?: boolean;
+  enableFeedback?: boolean;
+  feedbackCap?: number;
+}
+
+export interface MatchedAliasItem {
+  term: string;
+  expansion: string;
+  relation: AliasRelation;
+  scope: string;
+  intent: string;
+}
+
+export interface FeedbackAdjustment {
+  multiplier: number;
+  net: number;
+  positive: number;
+  negative: number;
+  reasons: string[];
+}
+
+export interface ResolvedPersonalization {
+  applied: boolean;
+  scope: string;
+  intent: string | null;
+  aliasesEnabled: boolean;
+  feedbackEnabled: boolean;
+  feedbackCap: number;
+  expandedPhrases: string[];
+  matchedAliases: MatchedAliasItem[];
+  hints: { term: string; expansion: string; relation: "related" | "remedy" }[];
+  feedbackByTweet: Map<string, FeedbackAdjustment>;
+}
+
+export function isAliasesFeatureEnabled(): boolean {
+  const raw = (process.env.X_ENABLE_ALIASES || "1").trim().toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "off";
+}
+
+export function isFeedbackFeatureEnabled(): boolean {
+  const raw = (process.env.X_ENABLE_FEEDBACK || "1").trim().toLowerCase();
+  return raw !== "0" && raw !== "false" && raw !== "off";
+}
+
+export function getConfiguredFeedbackCap(): number {
+  const raw = (process.env.X_FEEDBACK_CAP || "0.05").trim();
+  const parsed = Number.parseFloat(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return Math.min(0.20, parsed);
+}
+
+export function resolveQueryPersonalization(opts: PersonalizationOptions): ResolvedPersonalization {
+  const scope = validateScope(opts.scope);
+  const intentNorm = opts.intent ? opts.intent.trim().toLowerCase() : null;
+  const aliasesEnabled = (opts.enableAliases ?? isAliasesFeatureEnabled()) && isLearningEnabled();
+  const feedbackCap = Math.max(0, Math.min(0.20, opts.feedbackCap ?? getConfiguredFeedbackCap()));
+  const feedbackEnabled =
+    (opts.enableFeedback ?? isFeedbackFeatureEnabled()) &&
+    isLearningEnabled() &&
+    feedbackCap > 0 &&
+    Boolean(intentNorm && intentNorm !== "*");
+
+  const empty: ResolvedPersonalization = {
+    applied: false,
+    scope,
+    intent: intentNorm,
+    aliasesEnabled,
+    feedbackEnabled,
+    feedbackCap,
+    expandedPhrases: [],
+    matchedAliases: [],
+    hints: [],
+    feedbackByTweet: new Map(),
+  };
+
+  if (!isLearningEnabled() || !isScopeAuthorized(scope)) {
+    return empty;
+  }
+  if (!aliasesEnabled && !feedbackEnabled) {
+    return empty;
+  }
+
+  try {
+    const db = openKnowledgeDb();
+    const rawScopes = scope === "global" ? ["global"] : [scope, "global"];
+    const scopes = rawScopes.filter((s) => isScopeAuthorized(s));
+    if (scopes.length === 0) return empty;
+    const scopePlaceholders = scopes.map(() => "?").join(",");
+
+    const expandedPhrases: string[] = [];
+    const matchedAliases: MatchedAliasItem[] = [];
+    const hints: { term: string; expansion: string; relation: "related" | "remedy" }[] = [];
+
+    if (aliasesEnabled && (opts.freeText.trim().length > 0 || opts.queryTerms.length > 0)) {
+      const freeNorm = normalizeForDedup(opts.freeText);
+      const termSet = new Set(opts.queryTerms.map((t) => t.toLowerCase()));
+
+      const intents = intentNorm && intentNorm !== "*" ? [intentNorm, "*"] : ["*"];
+      const intentPlaceholders = intents.map(() => "?").join(",");
+
+      const aliasRows = db
+        .prepare(
+          `SELECT scope, intent, term, term_norm, expansion, expansion_norm, relation
+           FROM query_aliases
+           WHERE deleted_at IS NULL
+             AND scope IN (${scopePlaceholders})
+             AND intent IN (${intentPlaceholders})
+           ORDER BY updated_at DESC, alias_id ASC`
+        )
+        .all(...scopes, ...intents) as {
+        scope: string;
+        intent: string;
+        term: string;
+        term_norm: string;
+        expansion: string;
+        expansion_norm: string;
+        relation: AliasRelation;
+      }[];
+
+      // Sort exact scope & exact intent first
+      aliasRows.sort((a, b) => {
+        const aS = a.scope === scope ? 1 : 0;
+        const bS = b.scope === scope ? 1 : 0;
+        if (bS !== aS) return bS - aS;
+        const aI = intentNorm && a.intent === intentNorm ? 1 : 0;
+        const bI = intentNorm && b.intent === intentNorm ? 1 : 0;
+        return bI - aI;
+      });
+
+      const seenExpansionNorm = new Set<string>();
+      const seenHintKey = new Set<string>();
+
+      for (const row of aliasRows) {
+        // 1-hop literal/token match against the user's ORIGINAL query only (never recursive!)
+        const matched =
+          termSet.has(row.term_norm) ||
+          (row.term_norm.length >= 2 && freeNorm.includes(row.term_norm));
+        if (!matched) continue;
+
+        if (row.relation === "synonym") {
+          if (expandedPhrases.length >= 3) continue; // Cap: max 3 synonym expansions
+          if (seenExpansionNorm.has(row.expansion_norm) || termSet.has(row.expansion_norm)) continue;
+          seenExpansionNorm.add(row.expansion_norm);
+          expandedPhrases.push(row.expansion);
+          matchedAliases.push({
+            term: row.term,
+            expansion: row.expansion,
+            relation: row.relation,
+            scope: row.scope,
+            intent: row.intent,
+          });
+        } else {
+          const hk = `${row.relation}|${row.term_norm}|${row.expansion_norm}`;
+          if (seenHintKey.has(hk)) continue;
+          seenHintKey.add(hk);
+          hints.push({
+            term: row.term,
+            expansion: row.expansion,
+            relation: row.relation,
+          });
+          matchedAliases.push({
+            term: row.term,
+            expansion: row.expansion,
+            relation: row.relation,
+            scope: row.scope,
+            intent: row.intent,
+          });
+        }
+      }
+    }
+
+    const feedbackByTweet = new Map<string, FeedbackAdjustment>();
+    if (feedbackEnabled && intentNorm && intentNorm !== "*") {
+      const fbRows = db
+        .prepare(
+          `SELECT scope, tweet_id, direction, reason
+           FROM retrieval_feedback
+           WHERE deleted_at IS NULL
+             AND scope IN (${scopePlaceholders})
+             AND intent = ?
+           ORDER BY created_at ASC`
+        )
+        .all(...scopes, intentNorm) as {
+        scope: string;
+        tweet_id: string;
+        direction: FeedbackDirection;
+        reason: string;
+      }[];
+
+      // Group by tweet_id; if exact project scope has feedback for a tweet, it takes precedence over global
+      const exactScopeTweets = new Set(
+        scope !== "global" ? fbRows.filter((r) => r.scope === scope).map((r) => r.tweet_id) : []
+      );
+
+      const agg = new Map<string, { pos: number; neg: number; reasons: string[] }>();
+      for (const r of fbRows) {
+        if (exactScopeTweets.has(r.tweet_id) && r.scope !== scope) continue;
+        const cur = agg.get(r.tweet_id) || { pos: 0, neg: 0, reasons: [] };
+        if (r.direction === "positive") cur.pos++;
+        else cur.neg++;
+        if (cur.reasons.length < 3 && !cur.reasons.includes(r.reason)) {
+          cur.reasons.push(r.reason);
+        }
+        agg.set(r.tweet_id, cur);
+      }
+
+      for (const [tid, counts] of agg.entries()) {
+        const net = counts.pos - counts.neg;
+        if (net === 0) continue;
+        // Bounded adjustment: 1 vote -> ±0.5 * cap, >=2 net votes -> ±cap
+        const deltaFrac = Math.max(-feedbackCap, Math.min(feedbackCap, net * (feedbackCap / 2)));
+        feedbackByTweet.set(tid, {
+          multiplier: 1 + deltaFrac,
+          net,
+          positive: counts.pos,
+          negative: counts.neg,
+          reasons: counts.reasons,
+        });
+      }
+    }
+
+    return {
+      applied: expandedPhrases.length > 0 || hints.length > 0 || feedbackByTweet.size > 0,
+      scope,
+      intent: intentNorm,
+      aliasesEnabled,
+      feedbackEnabled,
+      feedbackCap,
+      expandedPhrases,
+      matchedAliases,
+      hints,
+      feedbackByTweet,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+// ============================================================================
+// Direction B: Webpage Archives & Vector Chunks Storage (001 Phase 3)
+// ============================================================================
+
+export interface WebpageArchiveRow {
+  url_hash: string;
+  url: string;
+  title: string;
+  site_name: string;
+  status: "ok" | "failed" | "blocked";
+  content_chars: number;
+  error_message: string | null;
+  fetched_at: string;
+}
+
+export function getWebpageArchiveRecord(urlHash: string): WebpageArchiveRow | null {
+  try {
+    const db = openKnowledgeDb();
+    const row = db
+      .prepare("SELECT * FROM webpage_archives WHERE url_hash = ?")
+      .get(urlHash) as WebpageArchiveRow | undefined;
+    return row || null;
+  } catch {
+    return null;
+  }
+}
+
+export function upsertWebpageArchiveRecord(record: WebpageArchiveRow): void {
+  const db = openKnowledgeDb();
+  db.prepare(
+    `INSERT INTO webpage_archives (url_hash, url, title, site_name, status, content_chars, error_message, fetched_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(url_hash) DO UPDATE SET
+       url = excluded.url,
+       title = excluded.title,
+       site_name = excluded.site_name,
+       status = excluded.status,
+       content_chars = excluded.content_chars,
+       error_message = excluded.error_message,
+       fetched_at = excluded.fetched_at`
+  ).run(
+    record.url_hash,
+    record.url,
+    record.title,
+    record.site_name,
+    record.status,
+    record.content_chars,
+    record.error_message,
+    record.fetched_at
+  );
+}
+
+export function getWebpageArchiveStats(): { ok: number; failed: number; blocked: number } {
+  try {
+    const db = openKnowledgeDb();
+    const rows = db
+      .prepare("SELECT status, COUNT(*) AS c FROM webpage_archives GROUP BY status")
+      .all() as { status: string; c: number }[];
+    const out = { ok: 0, failed: 0, blocked: 0 };
+    for (const r of rows) {
+      if (r.status === "ok") out.ok = r.c;
+      else if (r.status === "blocked") out.blocked = r.c;
+      else out.failed += r.c;
+    }
+    return out;
+  } catch {
+    return { ok: 0, failed: 0, blocked: 0 };
+  }
+}
+
+export type StoredChunkHashRow = {
+  chunk_id: string;
+  content_hash: string;
+  has_model_vector: number;
+};
+
+export function getStoredChunkHashesForTweet(tweetId: string, model: string): Map<string, StoredChunkHashRow> {
+  const db = openKnowledgeDb();
+  const rows = db
+    .prepare(
+      `SELECT c.chunk_id, c.content_hash,
+              CASE WHEN e.chunk_id IS NOT NULL AND e.model = ? THEN 1 ELSE 0 END AS has_model_vector
+       FROM knowledge_chunks c
+       LEFT JOIN chunk_embeddings e ON e.chunk_id = c.chunk_id
+       WHERE c.tweet_id = ?`
+    )
+    .all(model, tweetId) as StoredChunkHashRow[];
+  const map = new Map<string, StoredChunkHashRow>();
+  for (const r of rows) map.set(r.chunk_id, r);
+  return map;
+}
+
+export interface ChunkUpsertItem {
+  chunk_id: string;
+  source_kind: string;
+  chunk_index: number;
+  content_hash: string;
+  text_excerpt: string;
+  vector?: Float32Array;
+}
+
+export function upsertTweetChunksAndEmbeddings(
+  tweetId: string,
+  model: string,
+  dims: number,
+  chunks: ChunkUpsertItem[]
+): void {
+  const db = openKnowledgeDb();
+  const ts = nowIso();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const keepIds = new Set(chunks.map((c) => c.chunk_id));
+    const existing = db
+      .prepare("SELECT chunk_id FROM knowledge_chunks WHERE tweet_id = ?")
+      .all(tweetId) as { chunk_id: string }[];
+    const delStmt = db.prepare("DELETE FROM knowledge_chunks WHERE chunk_id = ?");
+    for (const row of existing) {
+      if (!keepIds.has(row.chunk_id)) {
+        delStmt.run(row.chunk_id);
+      }
+    }
+
+    const upsertChunkStmt = db.prepare(
+      `INSERT INTO knowledge_chunks (chunk_id, tweet_id, source_kind, chunk_index, content_hash, text_excerpt, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(chunk_id) DO UPDATE SET
+         source_kind = excluded.source_kind,
+         chunk_index = excluded.chunk_index,
+         content_hash = excluded.content_hash,
+         text_excerpt = excluded.text_excerpt,
+         updated_at = excluded.updated_at`
+    );
+    const upsertVecStmt = db.prepare(
+      `INSERT INTO chunk_embeddings (chunk_id, model, dims, vector, created_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(chunk_id) DO UPDATE SET
+         model = excluded.model,
+         dims = excluded.dims,
+         vector = excluded.vector,
+         created_at = excluded.created_at`
+    );
+
+    for (const c of chunks) {
+      upsertChunkStmt.run(c.chunk_id, tweetId, c.source_kind, c.chunk_index, c.content_hash, c.text_excerpt, ts);
+      if (c.vector) {
+        const bytes = new Uint8Array(c.vector.buffer, c.vector.byteOffset, c.vector.byteLength);
+        upsertVecStmt.run(c.chunk_id, model, dims, bytes, ts);
+      }
+    }
+
+    bumpReadVersion(db);
+    db.exec("COMMIT");
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export interface LoadedEmbeddingRow {
+  chunk_id: string;
+  tweet_id: string;
+  source_kind: string;
+  vector: Float32Array;
+}
+
+export function loadActiveEmbeddings(model: string, dims: number): {
+  readVersion: number;
+  rows: LoadedEmbeddingRow[];
+  mismatchedModels: string[];
+} {
+  try {
+    const db = openKnowledgeDb();
+    const readVersion = getReadVersion();
+    const models = db
+      .prepare("SELECT DISTINCT model FROM chunk_embeddings")
+      .all() as { model: string }[];
+    const mismatchedModels = models.map((m) => m.model).filter((m) => m !== model);
+
+    const rawRows = db
+      .prepare(
+        `SELECT c.chunk_id, c.tweet_id, c.source_kind, e.vector
+         FROM chunk_embeddings e
+         JOIN knowledge_chunks c ON c.chunk_id = e.chunk_id
+         WHERE e.model = ? AND e.dims = ?`
+      )
+      .all(model, dims) as {
+      chunk_id: string;
+      tweet_id: string;
+      source_kind: string;
+      vector: Uint8Array;
+    }[];
+
+    const rows: LoadedEmbeddingRow[] = [];
+    for (const r of rawRows) {
+      if (r.vector.byteLength !== dims * 4) continue;
+      const copy = new Uint8Array(r.vector.byteLength);
+      copy.set(r.vector);
+      rows.push({
+        chunk_id: r.chunk_id,
+        tweet_id: r.tweet_id,
+        source_kind: r.source_kind,
+        vector: new Float32Array(copy.buffer),
+      });
+    }
+    return { readVersion, rows, mismatchedModels };
+  } catch {
+    return { readVersion: 0, rows: [], mismatchedModels: [] };
+  }
+}
+
+export function getEmbeddingStats(): {
+  totalChunks: number;
+  totalVectors: number;
+  models: { model: string; dims: number; count: number }[];
+} {
+  try {
+    const db = openKnowledgeDb();
+    const totalChunks = (
+      db.prepare("SELECT COUNT(*) AS c FROM knowledge_chunks").get() as { c: number }
+    ).c;
+    const models = db
+      .prepare(
+        "SELECT model, dims, COUNT(*) AS count FROM chunk_embeddings GROUP BY model, dims ORDER BY count DESC"
+      )
+      .all() as { model: string; dims: number; count: number }[];
+    const totalVectors = models.reduce((acc, m) => acc + m.count, 0);
+    return { totalChunks, totalVectors, models };
+  } catch {
+    return { totalChunks: 0, totalVectors: 0, models: [] };
   }
 }

@@ -9,6 +9,7 @@ import bookmarksRouter from "./routes/bookmarks";
 import statsRouter from "./routes/stats";
 import previewRouter from "./routes/preview";
 import articleRouter from "./routes/article";
+import webpageRouter from "./routes/webpage";
 import mediaRouter from "./routes/media";
 import syncStatusRouter from "./routes/sync-status";
 import mcpRouter, { isRemoteMcpEnabled, resolveMcpAuthToken } from "./routes/mcp";
@@ -47,6 +48,7 @@ app.use("/api/bookmarks", bookmarksRouter);
 app.use("/api/stats", statsRouter);
 app.use("/api/preview", previewRouter);
 app.use("/api/article-content", articleRouter);
+app.use("/api/webpage-content", webpageRouter);
 app.use("/api/media", mediaRouter);
 app.use("/api/sync-status", syncStatusRouter);
 

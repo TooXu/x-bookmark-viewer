@@ -1,0 +1,304 @@
+{
+  "version": "1.0.0",
+  "description": "Sanitized synthetic bilingual evaluation suite for 001 Phase 3 (BM25 + Webpage + Hybrid RRF) and 002 V13 (Query Aliases + Intent Feedback)",
+  "bookmarks": [
+    {
+      "id": "810001",
+      "authorHandle": "context_lab",
+      "authorName": "Context Lab",
+      "postedAt": "2026-05-10T08:00:00Z",
+      "bookmarkedAt": "2026-05-11T08:00:00Z",
+      "text": "Why LLM performance degrades in long threads: Context Rot and lost in the middle attention dilution across 100k tokens.",
+      "links": []
+    },
+    {
+      "id": "810002",
+      "authorHandle": "agent_builder",
+      "authorName": "Agent Builder",
+      "postedAt": "2026-05-12T08:00:00Z",
+      "bookmarkedAt": "2026-05-13T08:00:00Z",
+      "text": "Practical guide to Context Compaction and structured handoff files for multi-session coding agents.",
+      "links": []
+    },
+    {
+      "id": "810003",
+      "authorHandle": "swarm_eng",
+      "authorName": "Swarm Eng",
+      "postedAt": "2026-05-14T08:00:00Z",
+      "bookmarkedAt": "2026-05-15T08:00:00Z",
+      "text": "Multi-Agent Orchestration patterns: separating planner, builder, and independent evaluator subagents.",
+      "links": []
+    },
+    {
+      "id": "810004",
+      "authorHandle": "sec_research",
+      "authorName": "Sec Research",
+      "postedAt": "2026-05-16T08:00:00Z",
+      "bookmarkedAt": "2026-05-17T08:00:00Z",
+      "text": "Defending tool-using agents against indirect Prompt Injection hidden inside untrusted external web pages.",
+      "links": []
+    },
+    {
+      "id": "810005",
+      "authorHandle": "sqlite_craft",
+      "authorName": "SQLite Craft",
+      "postedAt": "2026-05-18T08:00:00Z",
+      "bookmarkedAt": "2026-05-19T08:00:00Z",
+      "text": "Local-first personal knowledge architecture with single-file SQLite WAL mode and atomic transactions.",
+      "links": []
+    },
+    {
+      "id": "810006",
+      "authorHandle": "skill_arch",
+      "authorName": "Skill Architect",
+      "postedAt": "2026-05-20T08:00:00Z",
+      "bookmarkedAt": "2026-05-21T08:00:00Z",
+      "text": "Progressive Disclosure in modular agent skills: keep SKILL.md concise and load reference docs on demand.",
+      "links": []
+    },
+    {
+      "id": "810007",
+      "authorHandle": "graph_sql",
+      "authorName": "Graph SQL",
+      "postedAt": "2026-06-01T08:00:00Z",
+      "bookmarkedAt": "2026-06-02T08:00:00Z",
+      "text": "x.com/i/article/810007",
+      "articleTitle": "基于 SQL 动态超边的多跳知识库检索架构",
+      "articleContent": "传统向量切块在跨文档多跳推理时容易断链。SAG 在入库阶段提炼事项卡片与实体存入关系表，在查询阶段通过 SQL JOIN 动态构建局部超边完成多跳串联。",
+      "links": []
+    },
+    {
+      "id": "810008",
+      "authorHandle": "rag_eval_cn",
+      "authorName": "RAG 评测笔记",
+      "postedAt": "2026-06-03T08:00:00Z",
+      "bookmarkedAt": "2026-06-04T08:00:00Z",
+      "text": "企业知识库验收实战指南：不能只看回答像不像，必须建立固定评测集考核 Top-k 片段召回率、旧版本停用隔离与低置信度诚实拒答。",
+      "links": []
+    },
+    {
+      "id": "810009",
+      "authorHandle": "rag_tuning_generic",
+      "authorName": "RAG 初学",
+      "postedAt": "2026-06-05T08:00:00Z",
+      "bookmarkedAt": "2026-06-06T08:00:00Z",
+      "text": "企业知识库验收速览：上传几份文档即可快速上线问答系统，无需准备评测集与复杂回归。",
+      "links": []
+    },
+    {
+      "id": "810010",
+      "authorHandle": "quote_curator",
+      "authorName": "Quote Curator",
+      "postedAt": "2026-06-07T08:00:00Z",
+      "bookmarkedAt": "2026-06-08T08:00:00Z",
+      "text": "非常赞同下面这条关于记忆治理的总结：",
+      "quotedTweet": {
+        "id": "710010",
+        "authorHandle": "harness_author",
+        "authorName": "Harness Author",
+        "url": "https://x.com/harness_author/status/710010",
+        "text": "共享知识库最怕幻觉污染：每次未验证经验先记为候选信号，经过实践验证后再升级为长期记忆基因。"
+      },
+      "links": []
+    },
+    {
+      "id": "810011",
+      "authorHandle": "link_sharer",
+      "authorName": "Link Sharer",
+      "postedAt": "2026-06-09T08:00:00Z",
+      "bookmarkedAt": "2026-06-10T08:00:00Z",
+      "text": "这篇外部博客讲透了零信任隧道与双因子服务鉴权的设计，强烈推荐收藏。",
+      "links": ["https://blog.example.org/zero-trust-mcp-gateway"],
+      "webpageTitle": "Zero-Trust Streamable HTTP MCP Gateway Design",
+      "webpageContent": "To expose a personal MCP server safely across workstations, combine edge Service Auth tokens with an origin 256-bit Bearer token verified via constant-time comparison and per-IP failure rate limiting."
+    },
+    {
+      "id": "810012",
+      "authorHandle": "obsidian_workflow",
+      "authorName": "Obsidian Workflow",
+      "postedAt": "2026-06-11T08:00:00Z",
+      "bookmarkedAt": "2026-06-12T08:00:00Z",
+      "text": "把原始网页剪藏到 raw 目录，由 LLM 增量编译成带反向链接的 Markdown Wiki，并在 Obsidian 中审阅图表与幻灯片。",
+      "links": []
+    },
+    {
+      "id": "810013",
+      "authorHandle": "perf_profiler",
+      "authorName": "Perf Profiler",
+      "postedAt": "2026-06-13T08:00:00Z",
+      "bookmarkedAt": "2026-06-14T08:00:00Z",
+      "text": "移动端冷启动优化清单：延迟非关键 SDK 初始化，消除主线程同步磁盘 I/O 与反射调用。",
+      "links": []
+    },
+    {
+      "id": "810014",
+      "authorHandle": "context_noise",
+      "authorName": "Context Noise",
+      "postedAt": "2026-06-15T08:00:00Z",
+      "bookmarkedAt": "2026-06-16T08:00:00Z",
+      "text": "Context Rot notes deprecated draft: ignore this outdated experiment with noisy parameters.",
+      "links": []
+    }
+  ],
+  "aliases": [
+    { "intent": "*", "term": "越聊越笨", "expansion": "Context Rot", "relation": "synonym" },
+    { "intent": "*", "term": "长对话失忆", "expansion": "Context Compaction", "relation": "synonym" },
+    { "intent": "*", "term": "多个ai协作", "expansion": "Multi-Agent Orchestration", "relation": "synonym" },
+    { "intent": "*", "term": "提示词注入", "expansion": "Prompt Injection", "relation": "synonym" },
+    { "intent": "*", "term": "本地优先", "expansion": "local-first SQLite", "relation": "synonym" },
+    { "intent": "*", "term": "渐进式披露", "expansion": "Progressive Disclosure", "relation": "synonym" },
+    { "intent": "*", "term": "越聊越笨", "expansion": "Context Compaction", "relation": "remedy" }
+  ],
+  "feedback": [
+    {
+      "intent": "enterprise-rag",
+      "tweet_id": "810008",
+      "direction": "positive",
+      "reason": "准确覆盖 Top-k 召回评测与旧版本停用隔离"
+    },
+    {
+      "intent": "enterprise-rag",
+      "tweet_id": "810008",
+      "direction": "positive",
+      "reason": "二次验证对企业知识库验收有效"
+    },
+    {
+      "intent": "enterprise-rag",
+      "tweet_id": "810009",
+      "direction": "negative",
+      "reason": "仅上传 PDF 无评测体系，与严肃企业验收意图不符"
+    }
+  ],
+  "queries": [
+    {
+      "id": "Q01",
+      "split": "dev",
+      "category": "zh_exact",
+      "query": "多跳推理 动态超边 SQL",
+      "expectedIds": ["810007"]
+    },
+    {
+      "id": "Q02",
+      "split": "holdout",
+      "category": "zh_exact",
+      "query": "Markdown Wiki 反向链接 Obsidian",
+      "expectedIds": ["810012"]
+    },
+    {
+      "id": "Q03",
+      "split": "holdout",
+      "category": "zh_exact",
+      "query": "移动端 冷启动 主线程 I/O",
+      "expectedIds": ["810013"]
+    },
+    {
+      "id": "Q04",
+      "split": "dev",
+      "category": "en_exact",
+      "query": "Context Compaction handoff coding agents",
+      "expectedIds": ["810002"]
+    },
+    {
+      "id": "Q05",
+      "split": "holdout",
+      "category": "en_exact",
+      "query": "indirect Prompt Injection untrusted web pages",
+      "expectedIds": ["810004"]
+    },
+    {
+      "id": "Q06",
+      "split": "holdout",
+      "category": "en_exact",
+      "query": "Progressive Disclosure SKILL.md",
+      "expectedIds": ["810006"]
+    },
+    {
+      "id": "Q07",
+      "split": "dev",
+      "category": "cross_lang",
+      "query": "为什么大模型越聊越笨 注意力稀释",
+      "expectedIds": ["810001"]
+    },
+    {
+      "id": "Q08",
+      "split": "dev",
+      "category": "cross_lang",
+      "query": "如何解决长对话失忆与跨会话交接",
+      "expectedIds": ["810002"]
+    },
+    {
+      "id": "Q09",
+      "split": "holdout",
+      "category": "cross_lang",
+      "query": "多个AI协作编排与独立审查",
+      "expectedIds": ["810003"]
+    },
+    {
+      "id": "Q10",
+      "split": "holdout",
+      "category": "cross_lang",
+      "query": "外部网页里的提示词注入越权指令怎么防",
+      "expectedIds": ["810004"]
+    },
+    {
+      "id": "Q11",
+      "split": "holdout",
+      "category": "cross_lang",
+      "query": "本地优先的单文件离线数据库架构",
+      "expectedIds": ["810005"]
+    },
+    {
+      "id": "Q12",
+      "split": "holdout",
+      "category": "cross_lang",
+      "query": "模块化技能如何按需加载实现渐进式披露",
+      "expectedIds": ["810006"]
+    },
+    {
+      "id": "Q13",
+      "split": "dev",
+      "category": "quoted_tweet",
+      "query": "共享知识库 幻觉污染 记忆基因",
+      "expectedIds": ["810010"]
+    },
+    {
+      "id": "Q14",
+      "split": "holdout",
+      "category": "webpage_archive",
+      "query": "Service Auth constant-time Bearer rate limiting",
+      "expectedIds": ["810011"]
+    },
+    {
+      "id": "Q15",
+      "split": "dev",
+      "category": "intent_feedback",
+      "intent": "enterprise-rag",
+      "query": "企业知识库 验收",
+      "expectedIds": ["810008"]
+    },
+    {
+      "id": "Q16",
+      "split": "holdout",
+      "category": "intent_feedback",
+      "intent": "enterprise-rag",
+      "query": "企业知识库 验收 评测集",
+      "expectedIds": ["810008"]
+    },
+    {
+      "id": "Q17",
+      "split": "holdout",
+      "category": "hard_filter",
+      "query": "Context Rot -deprecated author:context_lab",
+      "expectedIds": ["810001"],
+      "forbiddenIds": ["810014"]
+    },
+    {
+      "id": "Q18",
+      "split": "holdout",
+      "category": "hard_filter",
+      "query": "\"single-file SQLite WAL\"",
+      "expectedIds": ["810005"],
+      "forbiddenIds": ["810001", "810002"]
+    }
+  ]
+}

@@ -22,7 +22,7 @@
 
 **独立验收标准**：可在 Web 端与本地 Agent 两处为任意书签写 Markdown 笔记、加星标、打自定义标签、归入专题合集；笔记/标签立刻进入高权重搜索；Web 端可见 `quotedTweet` 引用原文；Mac 与 VPS 间 `knowledge.db` 行级合并零丢失。
 
-- [ ] **T006** [Infra] 确认 VPS Node.js 版本并选定 SQLite 驱动（优先 `node:sqlite`，若 Node < 22.5 则引入 `better-sqlite3`），在 `server/lib/knowledge-store.ts` 实现 `knowledge.db` 自动初始化（WAL 模式）与 schema 迁移版本管理
+- [x] **T006** [Infra] 确认 VPS Node.js 版本并选定 SQLite 驱动（采用 Node 内置 `node:sqlite`），在 `server/lib/knowledge-store.ts` 实现 `knowledge.db` 自动初始化（WAL 模式）与 schema 迁移版本管理（v1–v3）
 - [ ] **T007** [US3] 在 `server/lib/knowledge-store.ts` 实现 `bookmark_annotations`、`note_revisions`、`bookmark_tags`、`collections`、`collection_items` 的事务 CRUD（含覆盖旧笔记前自动留痕 `note_revisions`）与 `exportDelta` / `mergeDelta`（LWW by `updated_at`）
 - [ ] **T008** [Infra] 抽离共享内核 `server/lib/knowledge-core.ts`：统一上游加载 + `knowledge.db` 叠加 + BM25 检索（赋予个人笔记与自定义标签最高权重 `4.5`），让 `server/routes/bookmarks.ts` 与 `mcp/knowledge.ts` 共同复用，消除重复代码
 - [ ] **T009** [US3] 在 `mcp/index.ts` 注册 3 个写入工具：`xbookmarks_annotate`（默认 `append` 防误覆写）、`xbookmarks_tag`、`xbookmarks_collect`，并更新 `xbookmarks_search` / `xbookmarks_browse` / `xbookmarks_overview` 支持自定义标签、合集、星标与笔记过滤
@@ -38,12 +38,12 @@
 
 **独立验收标准**：非 X 外部链接正文自动归档进 `cache/webpages/` 并可被检索与读取；中文提问可稳定召回纯英文高相关书签与长文；未配置 Embedding 时零报错无缝回退纯 BM25；评测集 Recall@5 达标。
 
-- [ ] **T015** [US4] 实现 `server/lib/webpage-archiver.ts`：复用 SSRF 私有网络拦截（含重定向目标校验），使用 `@mozilla/readability` + `linkedom` 提取干净 Markdown 写入 `cache/webpages/<sha1>.md`（单篇 ≤ 50KB），GitHub 仓库链接优先抓取 README，失败记录写入 `webpage_archives`（7 天冷却）
-- [ ] **T016** [US4] 新增 `scripts/prefetch-webpages.ts`（`npm run prefetch:webpages`）与 `server/routes/webpage.ts`（`GET /api/webpage-content`），接入 `scripts/vps-sync.sh` 定时增量归档（默认每次 `--limit 15`）
-- [ ] **T017** [US4] 将 `cache/webpages/` 接入 `server/lib/knowledge-core.ts` 全文索引，并在 `xbookmarks_get` 支持 `include_webpage` 参数读取外链归档正文
-- [ ] **T018** [US5] 设计并实现 `server/lib/embeddings.ts`：定义可插拔 `EmbeddingProvider`（支持 `ollama`、`openai`、`gemini`、`none`），实现长文/推文/外链/笔记按 500–800 字滑窗分块（`knowledge_chunks`）与 `content_hash` 增量缓存、L2 归一化 Float32 向量存储（`chunk_embeddings`）及内存点积余弦检索
-- [ ] **T019** [US5] 新增 `scripts/build-embeddings.ts`（`npm run build:embeddings`），支持增量更新与模型切换检测重建；在 `server/lib/knowledge-core.ts` 接入 BM25 + 向量 **RRF 融合排序**（`match_mode="hybrid"`，无向量或离线自动回退 `bm25`）
-- [ ] **T020** [US5] 建立脱敏评测集模板 `evals/knowledge-eval.example.json` 与个人评测运行脚本 `scripts/eval-retrieval.ts`（`npm run eval:retrieval`），对比纯 BM25 与 Hybrid RRF 在 ≥15 道中英/跨语言真实问题上的 Recall@5 与 MRR
+- [x] **T015** [US4] 实现 `server/lib/ssrf.ts` 与 `server/lib/webpage-archiver.ts`：复用 SSRF 私有网络拦截（含逐跳重定向目标校验），使用 `@mozilla/readability` + `linkedom` 提取干净 Markdown 写入 `cache/webpages/<sha1>.md`（单篇 ≤ 50KB），GitHub 仓库链接优先抓取 README，失败记录写入 `webpage_archives`（7 天冷却）
+- [x] **T016** [US4] 新增 `scripts/prefetch-webpages.ts`（`npm run prefetch:webpages`）与 `server/routes/webpage.ts`（`GET /api/webpage-content`），接入 `scripts/vps-sync.sh` 定时增量归档（默认每次 `--limit 15`）
+- [x] **T017** [US4] 将 `cache/webpages/` 接入全文索引（权重 `1.6`），并在 `xbookmarks_get` 支持 `include_webpage` / `webpage_offset` 参数读取外链归档正文
+- [x] **T018** [US5] 设计并实现 `server/lib/embeddings.ts`：定义可插拔 `EmbeddingProvider`（支持 `ollama`、`openai`、`gemini`、`none`），实现长文/推文/引用/外链滑窗分块（`knowledge_chunks`）与 `content_hash` 增量缓存、L2 归一化 Float32 向量存储（`chunk_embeddings`）及内存点积余弦检索
+- [x] **T019** [US5] 新增 `scripts/build-embeddings.ts`（`npm run build:embeddings`），支持增量更新与模型切换检测；接入 BM25 + 向量 **RRF 融合排序**（`match_mode="hybrid"`，无向量或离线自动回退 `bm25`）
+- [x] **T020** [US5] 建立脱敏评测集模板 `evals/knowledge-eval.example.json`（18 道双语/跨语言/外链/硬过滤题）与评测脚本 `scripts/eval-retrieval.ts`（`npm run eval:retrieval`），验证跨语言 Recall@5 `100%`、综合 MRR 提升 `+40.2%`、硬过滤违规 `0`
 
 ---
 

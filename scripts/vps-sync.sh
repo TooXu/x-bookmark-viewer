@@ -232,6 +232,14 @@ if [[ "$NO_ARTICLES" -eq 0 && "$ARTICLE_LIMIT" -gt 0 ]]; then
   (cd "$VIEWER_DIR" && npm run --silent prefetch:articles -- --limit "$ARTICLE_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: prefetch:articles had errors (non-fatal)."
 fi
 
+# Step 5b: Archive up to 15 external webpages into persistent Markdown cache
+WEBPAGE_LIMIT="${WEBPAGE_LIMIT:-15}"
+if [[ "$WEBPAGE_LIMIT" -gt 0 ]]; then
+  log "Step 5b: Archiving up to $WEBPAGE_LIMIT external webpages..."
+  write_status "running" "正在归档外部网页正文…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
+  (cd "$VIEWER_DIR" && npm run --silent prefetch:webpages -- --limit "$WEBPAGE_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: prefetch:webpages had errors (non-fatal)."
+fi
+
 AFTER_COUNT="$(wc -l < "$JSONL_FILE" | tr -d ' ')"
 DELTA=$((AFTER_COUNT - BEFORE_COUNT))
 FINISHED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"

@@ -9,7 +9,7 @@ import {
   getKnowledgeOverview,
   parseSearchQuery,
   resolveBookmarkLookup,
-  searchKnowledge,
+  searchKnowledgeAsync,
 } from "./knowledge.js";
 import { maybeRefreshInBackground, syncFromVps, syncLocalServer } from "./sync.js";
 import {
@@ -18,6 +18,7 @@ import {
   isLearningEnabled,
   queryHistory,
   recordToolTrace,
+  resolveQueryPersonalization,
   searchPersonalMemory,
   StoreError,
   ToolTraceReceipt,
@@ -153,7 +154,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
   const server = new McpServer(
     {
       name: "x-bookmarks-mcp-server",
-      version: learningMode ? "1.2.0" : "1.0.0",
+      version: learningMode ? "1.3.0" : "1.1.0",
     },
     {
       instructions: instructionsLines.join("\n"),
@@ -218,9 +219,9 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           .default("bookmarked")
           .describe("日期过滤基准：bookmarked（默认）或 posted"),
         match_mode: z
-          .enum(["bm25", "all"])
+          .enum(["bm25", "hybrid", "all"])
           .default("bm25")
-          .describe("匹配模式：bm25（默认，自然语言软匹配）或 all（全词命中）"),
+          .describe("匹配模式：bm25（默认词法检索）、hybrid（BM25 + 语义向量 RRF 融合，无向量自动降级 BM25）或 all（全词命中）"),
         limit: z.number().int().min(1).max(30).default(10).describe("返回书签条数，1~30，默认 10"),
         offset: z.number().int().min(0).default(0).describe("分页偏移量，默认 0"),
         response_format: z
@@ -233,6 +234,15 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
                 .boolean()
                 .optional()
                 .describe("是否联合召回个人已确认决策与避坑提示（学习模式默认 true，翻页或纯书签查询可传 false）"),
+              personalize: z
+                .boolean()
+                .optional()
+                .describe("是否启用已学习的词汇桥接 (query_aliases) 与意图内相关性反馈（默认随 include_memory 开启，传 false 获取纯基线结果）"),
+              intent: z
+                .string()
+                .max(64)
+                .optional()
+                .describe("可选：当前查询意图标识（如 'agent-memory' / 'rag-eval'），用于隔离特定意图下的检索正负反馈与术语映射"),
               memory_limit: z
                 .number()
                 .int()
@@ -264,6 +274,8 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
 
       const p = params as typeof params & {
         include_memory?: boolean;
+        personalize?: boolean;
+        intent?: string;
         memory_limit?: number;
         discussion_id?: string;
         scope?: string;
@@ -271,7 +283,21 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
         context?: z.infer<typeof ContextSchema>;
       };
 
-      const res = searchKnowledge({
+      const traceOpts = resolveTraceOpts(p);
+      const shouldIncludeMemory = learningMode && p.include_memory !== false;
+      const shouldPersonalize = shouldIncludeMemory && p.personalize !== false;
+      const pq = parseSearchQuery(p.query || "");
+
+      const personalization = shouldPersonalize
+        ? resolveQueryPersonalization({
+            scope: traceOpts.scope,
+            intent: p.intent,
+            freeText: pq.freeText,
+            queryTerms: pq.freeText.toLowerCase().split(/\s+/).filter(Boolean),
+          })
+        : undefined;
+
+      const res = await searchKnowledgeAsync({
         query: p.query,
         author: p.author,
         topic: p.topic,
@@ -282,11 +308,9 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
         matchMode: p.match_mode,
         limit: p.limit,
         offset: p.offset,
+        aliasExpansions: personalization?.expandedPhrases,
+        feedbackByTweet: personalization?.feedbackByTweet,
       });
-
-      const traceOpts = resolveTraceOpts(p);
-      const shouldIncludeMemory = learningMode && p.include_memory !== false;
-      const pq = parseSearchQuery(p.query || "");
       const hasBookmarkFilter = Boolean(
         p.author ||
           p.topic ||
@@ -307,10 +331,10 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
       const memory = shouldIncludeMemory
         ? searchPersonalMemory({
             scope: traceOpts.scope,
-            queryTerms: res.queryTerms,
+            queryTerms: [...res.queryTerms, ...(res.expandedTerms || [])],
             phrases: pq.phrases,
             excludedTerms: pq.excludedTerms,
-            matchMode: p.match_mode,
+            matchMode: p.match_mode === "all" ? "all" : "bm25",
             limit: p.memory_limit ?? 3,
             hasBookmarkFilter,
             hasBookmarkExclusion,
@@ -360,10 +384,22 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
 
       if (fatalError) return formatStoreError(fatalError);
 
+      const personalizationMeta = personalization
+        ? {
+            applied: personalization.applied,
+            scope: personalization.scope,
+            intent: personalization.intent,
+            expanded_synonyms: personalization.expandedPhrases,
+            hints: personalization.hints,
+            feedback_adjusted_ids: res.feedbackAdjustedIds || [],
+          }
+        : undefined;
+
       if (p.response_format === "json") {
         const payload = {
           ...res,
           ...(memory ? { memory } : {}),
+          ...(personalizationMeta ? { personalization: personalizationMeta } : {}),
           ...(trace ? { trace } : {}),
         };
         return {
@@ -372,6 +408,24 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
       }
 
       const lines: string[] = [];
+
+      if (personalizationMeta?.applied) {
+        const parts: string[] = [];
+        if (personalizationMeta.expanded_synonyms.length > 0) {
+          parts.push(`同义词扩展: ${personalizationMeta.expanded_synonyms.join(", ")}`);
+        }
+        if (personalizationMeta.hints.length > 0) {
+          parts.push(
+            `关联提示: ${personalizationMeta.hints.map((h) => `${h.term}→${h.expansion}(${h.relation})`).join(", ")}`
+          );
+        }
+        if (personalizationMeta.feedback_adjusted_ids.length > 0) {
+          parts.push(`意图反馈微调: ${personalizationMeta.feedback_adjusted_ids.length} 条`);
+        }
+        if (parts.length > 0) {
+          lines.push(`> 🧭 **个性化检索已应用**（${parts.join(" | ")}）\n`);
+        }
+      }
 
       if (memory && memory.status === "ok" && memory.items.length > 0) {
         const decisions = memory.items.filter((m) => m.role === "decision");
@@ -424,6 +478,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           const titleTag = item.articleTitle ? ` | 长文:《${item.articleTitle}》` : "";
           const badges: string[] = [];
           if (item.hasArticleContent) badges.push("含长文全文");
+          if (item.hasWebpageContent) badges.push("含外链正文");
           if (item.hasQuotedTweet) badges.push("含引用推文");
           const badgeStr = badges.length > 0 ? ` [${badges.join(" / ")}]` : "";
 
@@ -439,6 +494,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           lines.push(`- 链接: ${item.url}`);
           if (item.snippet) lines.push(`- 推文摘要: ${item.snippet}`);
           if (item.articleSnippet) lines.push(`- 长文命中片段: ${item.articleSnippet}`);
+          if (item.webpageSnippet) lines.push(`- 外链正文片段: ${item.webpageSnippet}`);
           if (item.quotedSnippet) lines.push(`- 引用推文片段: ${item.quotedSnippet}`);
           if (item.links.length > 0) lines.push(`- 外链: ${item.links.join(" , ")}`);
           lines.push("");
@@ -482,6 +538,15 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           .max(30000)
           .default(8000)
           .describe("单篇 X 长文最多返回字符数，默认 8000"),
+        include_webpage: z.boolean().default(true).describe("是否包含已归档的外部网页正文 Markdown，默认 true"),
+        webpage_offset: z.number().int().min(0).default(0).describe("外链归档正文字符起始偏移，默认 0"),
+        max_webpage_chars: z
+          .number()
+          .int()
+          .min(500)
+          .max(30000)
+          .default(8000)
+          .describe("单篇外链归档正文最多返回字符数，默认 8000"),
         response_format: z.enum(["markdown", "json"]).default("markdown").describe("输出格式"),
         ...(learningMode
           ? {
@@ -507,6 +572,9 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
         includeArticle: p.include_article,
         articleOffset: p.article_offset,
         maxArticleChars: p.max_article_chars,
+        includeWebpage: p.include_webpage,
+        webpageOffset: p.webpage_offset,
+        maxWebpageChars: p.max_webpage_chars,
       });
 
       const traceOpts = resolveTraceOpts(p);
@@ -570,6 +638,20 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
             const nextOffset = p.article_offset + bm.articleContent.length;
             lines.push(
               `\n> [长文已截断：已显示 ${p.article_offset}~${nextOffset} / 总长 ${bm.articleTotalLength} 字。可传入 article_offset=${nextOffset} 续读]`
+            );
+          }
+        }
+
+        if (bm.webpageContent) {
+          lines.push("");
+          lines.push(
+            `### 外链归档正文${bm.webpageTitle ? `：《${bm.webpageTitle}》` : ""}${bm.webpageUrl ? ` (${bm.webpageUrl})` : ""}`
+          );
+          lines.push(bm.webpageContent);
+          if (bm.webpageTruncated && bm.webpageTotalLength) {
+            const nextOffset = p.webpage_offset + bm.webpageContent.length;
+            lines.push(
+              `\n> [外链正文已截断：已显示 ${p.webpage_offset}~${nextOffset} / 总长 ${bm.webpageTotalLength} 字。可传入 webpage_offset=${nextOffset} 续读]`
             );
           }
         }
@@ -727,13 +809,15 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
         `# X Bookmarks 知识库概览`,
         `- **书签总数**: ${overview.totalBookmarks} 条（收藏范围: ${overview.dateRange.oldestBookmarkedDate || "?"} ~ ${overview.dateRange.newestBookmarkedDate || "?"}）`,
         `- **X 长文全文缓存**: ${overview.articlesCached} / ${overview.articlesTotal} 篇`,
+        `- **外链正文归档**: ${overview.webpagesCached} / ${overview.externalLinksTotal} 条`,
         `- **已索引引用推文**: ${overview.quotedTweetsIndexed} 条`,
+        `- **语义向量索引**: ${overview.embeddings.totalVectors} 向量块${overview.embeddings.models.length ? ` (${overview.embeddings.models.map((m) => `${m.model}:${m.count}`).join(", ")})` : "（当前纯 BM25 模式）"}`,
         `- **数据更新时间**: ${overview.localUpdatedAt || "未知"}`,
       ];
 
       if (learning) {
         lines.push(
-          `- **已沉淀个人知识**: ${learning.activeEntries} 条有效决策（学习事件 ${learning.totalEvents} 次，撤销 ${learning.undoneEvents} 次，检索轨迹 ${learning.traces} 条）`
+          `- **已沉淀个人知识**: ${learning.activeEntries} 条有效决策 | 词汇映射 ${learning.activeAliases} 条 | 检索反馈 ${learning.activeFeedback} 条（学习事件 ${learning.totalEvents} 次，撤销 ${learning.undoneEvents} 次，检索轨迹 ${learning.traces} 条）`
         );
       }
 
@@ -835,17 +919,39 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
       sources: z.array(SourceSchema).min(1).max(20),
     });
 
+    const AliasSchema = z.object({
+      intent: z
+        .string()
+        .max(64)
+        .optional()
+        .describe("可选：适用意图（默认 '*' 表示通用专业术语映射，如 '越聊越笨' -> 'Context Rot'）"),
+      term: z.string().min(1).max(120).describe("用户的自然语言/口语表达（如 '越聊越笨'）"),
+      expansion: z.string().min(1).max(120).describe("目标专业术语或英文检索词（如 'Context Rot'）"),
+      relation: z
+        .enum(["synonym", "related", "remedy"])
+        .describe("关系类型：synonym（同义词，参与一跳查询扩展）、related（相关概念，仅提示）、remedy（处理手段，仅提示）"),
+    });
+
+    const FeedbackSchema = z.object({
+      intent: z.string().min(1).max(64).describe("必填：当前查询意图标识（如 'agent-memory'，不跨意图降权）"),
+      tweet_id: z.string().min(1).describe("必填：针对的书签 ID（必须存在于书签库，仅限针对来源相关性的反馈）"),
+      direction: z.enum(["positive", "negative"]).describe("相关性反馈方向：positive 或 negative"),
+      reason: z.string().min(1).max(300).describe("反馈原因"),
+      signal_id: z.string().optional().describe("可选：用户信号 ID（turns 中有唯一匹配信号时自动推导）"),
+    });
+
     // 6. xbookmarks_learn
     server.registerTool(
       "xbookmarks_learn",
       {
-        title: "Record, Commit, Revise, or Undo Learned Personal Knowledge",
-        description: `将多轮讨论中经过用户明确认可、纠偏或实践反馈的知识沉淀到 knowledge.db（不修改上游 bookmarks.jsonl）：
+        title: "Record, Commit, Revise, Feedback, or Undo Learned Personal Knowledge",
+        description: `将多轮讨论中经过用户明确认可、纠偏、术语教学或检索相关性反馈沉淀到 knowledge.db（不修改上游 bookmarks.jsonl）：
 - action="record"：仅记录讨论转折（turns），不更新主检索；
-- action="commit"：提交知识变更（C1 支持 delta="create" | "extend" | "supersede"），须提供唯一 request_id 幂等键、reason、entry；若 turns 中恰有唯一 confirmation 片段，服务端自动推导 confirmation_id；
-- action="undo"：按 target_event_id 原子撤销该次学习事件（保留审计与单调版本号，存在后续依赖时返回 UNDO_CONFLICT）。`,
+- action="commit"：提交知识变更（支持 delta="create" | "extend" | "supersede"），须提供唯一 request_id 幂等键、reason、entry，也可顺带附带 aliases / feedback；
+- action="feedback"：独立提交词汇桥接映射（aliases，1~5 项）和/或意图内书签相关性正负反馈（feedback，1~5 项），无需 entry；
+- action="undo"：按 target_event_id 原子撤销该次学习事件（含决策、词汇映射与检索反馈）。`,
         inputSchema: {
-          action: z.enum(["record", "commit", "undo"]),
+          action: z.enum(["record", "commit", "feedback", "undo"]),
           request_id: z.string().min(1).max(96).describe("调用方生成的幂等键（超时重试须复用原键）"),
           session_id: z.string().optional().describe("可选：会话 ID"),
           discussion_id: z.string().optional().describe("可选：建议续传上次检索返回的 discussion_id"),
@@ -859,6 +965,8 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           knowledge_id: z.string().optional().describe("extend / supersede 时必填"),
           expected_version: z.number().int().positive().optional().describe("extend / supersede 时必填的乐观锁版本号"),
           entry: EntrySchema.optional().describe("action='commit' 时必填的完整知识快照"),
+          aliases: z.array(AliasSchema).min(1).max(5).optional().describe("可选：学习的词汇桥接映射（1~5 条）"),
+          feedback: z.array(FeedbackSchema).min(1).max(5).optional().describe("可选：意图内书签相关性反馈（1~5 条）"),
           target_event_id: z.string().optional().describe("action='undo' 时必填的目标学习事件 ID"),
           response_format: z.enum(["markdown", "json"]).default("markdown"),
         },
@@ -887,6 +995,8 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
               knowledge_id: params.knowledge_id,
               expected_version: params.expected_version,
               entry: params.entry,
+              aliases: params.aliases,
+              feedback: params.feedback,
               target_event_id: params.target_event_id,
             },
             resolveBookmarkLookup
@@ -897,11 +1007,18 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           }
 
           const replayTag = receipt.replayed ? "（幂等重放）" : "";
+          const auxTags: string[] = [];
+          if (receipt.affected.aliases) auxTags.push(`词汇映射 ${receipt.affected.aliases} 条`);
+          if (receipt.affected.feedback) auxTags.push(`检索反馈 ${receipt.affected.feedback} 条`);
+          const auxSuffix = auxTags.length > 0 ? ` | ${auxTags.join(" + ")}` : "";
+
           const summary = receipt.undo_of
-            ? `已撤销事件 ${receipt.undo_of}${replayTag} → 补偿事件 ${receipt.learning_event_id}${receipt.knowledge_id ? `（${receipt.knowledge_id} v${receipt.version}）` : ""}`
+            ? `已撤销事件 ${receipt.undo_of}${replayTag} → 补偿事件 ${receipt.learning_event_id}${receipt.knowledge_id ? `（${receipt.knowledge_id} v${receipt.version}）` : ""}${auxSuffix}`
             : receipt.knowledge_id
-              ? `已保存知识 ${receipt.knowledge_id} v${receipt.version} (${receipt.delta})${replayTag} | 事件 ${receipt.learning_event_id} | 讨论 ${receipt.discussion_id} | 关联来源 ${receipt.affected.sources} 条`
-              : `已记录讨论片段 ${receipt.affected.turns} 条${replayTag} | 事件 ${receipt.learning_event_id} | 讨论 ${receipt.discussion_id}`;
+              ? `已保存知识 ${receipt.knowledge_id} v${receipt.version} (${receipt.delta})${replayTag} | 事件 ${receipt.learning_event_id} | 讨论 ${receipt.discussion_id} | 关联来源 ${receipt.affected.sources} 条${auxSuffix}`
+              : params.action === "feedback"
+                ? `已记录个性化检索学习${replayTag}${auxSuffix} | 事件 ${receipt.learning_event_id} | 讨论 ${receipt.discussion_id}`
+                : `已记录讨论片段 ${receipt.affected.turns} 条${replayTag} | 事件 ${receipt.learning_event_id} | 讨论 ${receipt.discussion_id}`;
 
           return { content: [{ type: "text", text: summary }] };
         } catch (err) {

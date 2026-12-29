@@ -8,6 +8,7 @@ export const CACHE_ROOT = path.join(DATA_ROOT, "cache");
 export const ARTICLES_DIR = path.join(CACHE_ROOT, "articles");
 export const PREVIEWS_DIR = path.join(CACHE_ROOT, "previews");
 export const OCR_DIR = path.join(CACHE_ROOT, "ocr");
+export const WEBPAGES_DIR = path.join(CACHE_ROOT, "webpages");
 
 export interface CachedArticle {
   tweetId?: string;
@@ -26,11 +27,21 @@ export interface CachedPreview {
   fetchedAt?: string;
 }
 
+export interface CachedWebpage {
+  urlHash: string;
+  url: string;
+  title: string;
+  siteName: string;
+  content: string;
+  fetchedAt: string;
+}
+
 export interface EnrichedIndex {
   versionKey: string;
   articles: Map<string, CachedArticle>;
   previews: Map<string, CachedPreview>;
   ocr: Map<string, string>;
+  webpages: Map<string, CachedWebpage>;
 }
 
 let cachedIndex: EnrichedIndex | null = null;
@@ -60,7 +71,106 @@ function dirMtime(dir: string): number {
 }
 
 export function getEnrichmentVersionKey(): string {
-  return `${localMutationNonce}:${dirMtime(ARTICLES_DIR)}:${dirMtime(PREVIEWS_DIR)}:${dirMtime(OCR_DIR)}`;
+  return `${localMutationNonce}:${dirMtime(ARTICLES_DIR)}:${dirMtime(PREVIEWS_DIR)}:${dirMtime(OCR_DIR)}:${dirMtime(WEBPAGES_DIR)}`;
+}
+
+function parseWebpageMarkdownFile(raw: string, fallbackHash: string): CachedWebpage | null {
+  if (!raw || !raw.trim()) return null;
+  let url = "";
+  let title = "";
+  let siteName = "";
+  let fetchedAt = "";
+  let body = raw;
+
+  if (raw.startsWith("---\n")) {
+    const endIdx = raw.indexOf("\n---\n", 4);
+    if (endIdx !== -1) {
+      const fm = raw.slice(4, endIdx);
+      body = raw.slice(endIdx + 5).trim();
+      for (const line of fm.split("\n")) {
+        const colon = line.indexOf(":");
+        if (colon === -1) continue;
+        const k = line.slice(0, colon).trim();
+        let v = line.slice(colon + 1).trim();
+        if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) {
+          try {
+            v = JSON.parse(v) as string;
+          } catch {
+            v = v.slice(1, -1);
+          }
+        }
+        if (k === "url") url = v;
+        else if (k === "title") title = v;
+        else if (k === "site_name") siteName = v;
+        else if (k === "fetched_at") fetchedAt = v;
+      }
+    }
+  }
+
+  if (!body.trim()) return null;
+  return {
+    urlHash: fallbackHash,
+    url,
+    title,
+    siteName,
+    content: body,
+    fetchedAt,
+  };
+}
+
+export function readCachedWebpage(url: string): CachedWebpage | null {
+  const hash = urlHash(url);
+  const filePath = path.join(WEBPAGES_DIR, `${hash}.md`);
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, "utf-8");
+    const parsed = parseWebpageMarkdownFile(raw, hash);
+    if (parsed) {
+      if (!parsed.url) parsed.url = url;
+      return parsed;
+    }
+  } catch {
+    // ignore malformed or missing cache entry
+  }
+  return null;
+}
+
+export function writeCachedWebpage(
+  url: string,
+  data: { title?: string; siteName?: string; content: string; fetchedAt?: string }
+): CachedWebpage {
+  const hash = urlHash(url);
+  const fetchedAt = data.fetchedAt || new Date().toISOString();
+  const title = (data.title || "").replace(/\s+/g, " ").trim();
+  const siteName = (data.siteName || "").replace(/\s+/g, " ").trim();
+  const content = data.content.trim();
+  const fm = [
+    "---",
+    `url: ${JSON.stringify(url)}`,
+    `title: ${JSON.stringify(title)}`,
+    `site_name: ${JSON.stringify(siteName)}`,
+    `fetched_at: ${JSON.stringify(fetchedAt)}`,
+    "---",
+    "",
+    content,
+    "",
+  ].join("\n");
+
+  const filePath = path.join(WEBPAGES_DIR, `${hash}.md`);
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  fs.writeFileSync(tmp, fm, "utf-8");
+  fs.renameSync(tmp, filePath);
+  localMutationNonce++;
+
+  return {
+    urlHash: hash,
+    url,
+    title,
+    siteName,
+    content,
+    fetchedAt,
+  };
 }
 
 export function readCachedArticle(tweetId: string): CachedArticle | null {
@@ -71,7 +181,9 @@ export function readCachedArticle(tweetId: string): CachedArticle | null {
     if (!fs.existsSync(filePath)) return null;
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8")) as CachedArticle;
     if (parsed && (parsed.title || parsed.content)) return parsed;
-  } catch {}
+  } catch {
+    // ignore malformed or missing cache entry
+  }
   return null;
 }
 
@@ -100,7 +212,9 @@ export function readCachedPreview(url: string): CachedPreview | null {
     if (!fs.existsSync(filePath)) return null;
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8")) as CachedPreview;
     if (parsed && (parsed.title || parsed.description)) return parsed;
-  } catch {}
+  } catch {
+    // ignore malformed or missing cache entry
+  }
   return null;
 }
 
@@ -131,6 +245,7 @@ export function loadEnrichmentIndex(): EnrichedIndex {
   const articles = new Map<string, CachedArticle>();
   const previews = new Map<string, CachedPreview>();
   const ocr = new Map<string, string>();
+  const webpages = new Map<string, CachedWebpage>();
 
   if (fs.existsSync(ARTICLES_DIR)) {
     for (const file of fs.readdirSync(ARTICLES_DIR)) {
@@ -147,7 +262,9 @@ export function loadEnrichmentIndex(): EnrichedIndex {
             fetchedAt: parsed.fetchedAt,
           });
         }
-      } catch {}
+      } catch {
+    // ignore malformed or missing cache entry
+  }
     }
   }
 
@@ -171,7 +288,9 @@ export function loadEnrichmentIndex(): EnrichedIndex {
           previews.set(key, entry);
           if (parsed.url) previews.set(parsed.url, entry);
         }
-      } catch {}
+      } catch {
+    // ignore malformed or missing cache entry
+  }
     }
   }
 
@@ -185,10 +304,29 @@ export function loadEnrichmentIndex(): EnrichedIndex {
           | { text?: string };
         const text = typeof parsed === "string" ? parsed : parsed?.text;
         if (text) ocr.set(id, text);
-      } catch {}
+      } catch {
+    // ignore malformed or missing cache entry
+  }
     }
   }
 
-  cachedIndex = { versionKey, articles, previews, ocr };
+  if (fs.existsSync(WEBPAGES_DIR)) {
+    for (const file of fs.readdirSync(WEBPAGES_DIR)) {
+      if (!file.endsWith(".md")) continue;
+      try {
+        const hash = file.slice(0, -3);
+        const raw = fs.readFileSync(path.join(WEBPAGES_DIR, file), "utf-8");
+        const parsed = parseWebpageMarkdownFile(raw, hash);
+        if (parsed) {
+          webpages.set(hash, parsed);
+          if (parsed.url) webpages.set(parsed.url, parsed);
+        }
+      } catch {
+    // ignore malformed or missing cache entry
+  }
+    }
+  }
+
+  cachedIndex = { versionKey, articles, previews, ocr, webpages };
   return cachedIndex;
 }

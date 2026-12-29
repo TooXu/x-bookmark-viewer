@@ -15,6 +15,9 @@
     "mcp/**/*.ts",
     "server/lib/topics.ts",
     "server/lib/enrichment.ts",
-    "server/lib/knowledge-store.ts"
+    "server/lib/knowledge-store.ts",
+    "server/lib/ssrf.ts",
+    "server/lib/webpage-archiver.ts",
+    "server/lib/embeddings.ts"
   ]
 }
