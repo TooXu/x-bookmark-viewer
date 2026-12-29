@@ -38,9 +38,16 @@ export default function App() {
     toggleTopic,
     resetFilters,
     setPage,
+    refresh: refreshBookmarks,
   } = useBookmarks();
-  const facets = useFacets();
-  const { stats, loading: statsLoading } = useStats();
+  const { facets, refresh: refreshFacets } = useFacets();
+  const { stats, loading: statsLoading, refresh: refreshStats } = useStats();
+
+  const handleSyncComplete = useCallback(() => {
+    refreshBookmarks();
+    refreshFacets();
+    refreshStats();
+  }, [refreshBookmarks, refreshFacets, refreshStats]);
 
   const onImageClick = useCallback((url: string) => setOverlayUrl(url), []);
   const onCloseOverlay = useCallback(() => setOverlayUrl(null), []);
@@ -97,12 +104,12 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-1.5 sm:gap-2 ml-auto shrink-0">
-            <SyncStatusBadge />
+            <SyncStatusBadge onSyncComplete={handleSyncComplete} />
             <nav aria-label="视图切换" className="inline-flex rounded-xl bg-slate-100 p-1 shrink-0">
               <button
                 type="button"
                 onClick={() => setView("feed")}
-                className={`h-8 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
+                className={`h-8 flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
                   view === "feed"
                     ? "bg-white text-blue-700 shadow-xs"
                     : "text-slate-600 hover:text-slate-900"
@@ -113,7 +120,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setView("stats")}
-                className={`h-8 flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
+                className={`h-8 flex items-center gap-1 sm:gap-1.5 px-2 sm:px-3 text-xs font-medium rounded-lg whitespace-nowrap shrink-0 cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
                   view === "stats"
                     ? "bg-white text-blue-700 shadow-xs"
                     : "text-slate-600 hover:text-slate-900"

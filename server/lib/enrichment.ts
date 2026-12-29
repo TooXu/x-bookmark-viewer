@@ -3,7 +3,8 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 
-export const CACHE_ROOT = path.join(os.homedir(), ".fieldtheory/bookmarks/cache");
+export const DATA_ROOT = process.env.X_DATA_DIR || path.join(os.homedir(), ".fieldtheory/bookmarks");
+export const CACHE_ROOT = path.join(DATA_ROOT, "cache");
 export const ARTICLES_DIR = path.join(CACHE_ROOT, "articles");
 export const PREVIEWS_DIR = path.join(CACHE_ROOT, "previews");
 export const OCR_DIR = path.join(CACHE_ROOT, "ocr");

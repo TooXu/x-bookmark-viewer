@@ -52,6 +52,8 @@ log() {
   printf '[%s] %s\n' "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" "$*" | tee -a "$LOG_FILE"
 }
 
+FINAL_STATUS_WRITTEN=0
+
 write_status() {
   local status="$1"
   local message="${2:-}"
@@ -59,6 +61,9 @@ write_status() {
   local after="${4:-0}"
   local remote_only="${5:-null}"
   local finished_at="${6:-}"
+  if [[ "$status" != "running" ]]; then
+    FINAL_STATUS_WRITTEN=1
+  fi
   python3 - "$STATUS_FILE" "$status" "$message" "$STARTED_AT" "$finished_at" "$before" "$after" "$remote_only" <<'PY'
 import json, os, sys
 path, status, msg, started, finished, before, after, ro = sys.argv[1:9]
@@ -101,7 +106,13 @@ acquire_lock() {
 }
 
 cleanup() {
+  local rc=$?
   rm -f "$TMP_COOKIES" "/tmp/x_vps_sync_cli.txt"
+  if [[ "$FINAL_STATUS_WRITTEN" -eq 0 && -n "${STARTED_AT:-}" ]]; then
+    local now_count="${BEFORE_COUNT:-0}"
+    [[ -f "$JSONL_FILE" ]] && now_count="$(wc -l < "$JSONL_FILE" | tr -d ' ')"
+    write_status "error" "同步过程中意外中断 (exit $rc)，请查看日志" "${BEFORE_COUNT:-0}" "$now_count" "null" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" || true
+  fi
   rm -rf "$LOCK_DIR"
 }
 acquire_lock
@@ -155,6 +166,7 @@ PY
 
 # Step 1: Incremental sync
 log "Step 1: Incremental bookmark sync..."
+write_status "running" "正在增量拉取 X 书签…" "$BEFORE_COUNT" "$BEFORE_COUNT" "null" ""
 CLI_OUT="/tmp/x_vps_sync_cli.txt"
 set +e
 (cd "$CLI_DIR" && node dist/cli.js sync --no-media --cookies "$CT0" "$AUTH_TOKEN") >"$CLI_OUT" 2>&1
@@ -178,17 +190,22 @@ rm -f "$CLI_OUT"
 
 # Step 2: Rebuild SQLite index
 log "Step 2: Updating SQLite index..."
+MID_COUNT="$BEFORE_COUNT"
+[[ -f "$JSONL_FILE" ]] && MID_COUNT="$(wc -l < "$JSONL_FILE" | tr -d ' ')"
+write_status "running" "正在更新搜索索引…" "$BEFORE_COUNT" "$MID_COUNT" "null" ""
 (cd "$CLI_DIR" && node dist/cli.js index) >>"$LOG_FILE" 2>&1
 
 # Step 3: Coverage check + automatic rebuild if gaps detected
 REMOTE_ONLY="null"
 if [[ "$NO_VERIFY" -eq 0 && -f "$VERIFY_SCRIPT" ]]; then
   log "Step 3: Verifying sync coverage (direct, no proxy)..."
+  write_status "running" "正在校验同步完整性…" "$BEFORE_COUNT" "$MID_COUNT" "null" ""
   if python3 "$VERIFY_SCRIPT" --proxy "" >>"$LOG_FILE" 2>&1; then
     REMOTE_ONLY="$(python3 -c 'import json; d=json.load(open("/tmp/x_bookmarks_coverage.json")); print(len(d.get("remote_only", [])))' 2>/dev/null || echo 0)"
     log "Coverage check: remote_only=$REMOTE_ONLY"
     if [[ "$REMOTE_ONLY" -gt 0 ]]; then
       log "Detected $REMOTE_ONLY missing bookmark(s) — running full --rebuild..."
+      write_status "running" "检测到缺失 ${REMOTE_ONLY} 条，正在补抓…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
       (cd "$CLI_DIR" && node dist/cli.js sync --rebuild --yes --no-media --cookies "$CT0" "$AUTH_TOKEN") >>"$LOG_FILE" 2>&1
       (cd "$CLI_DIR" && node dist/cli.js index) >>"$LOG_FILE" 2>&1
       if python3 "$VERIFY_SCRIPT" --proxy "" >>"$LOG_FILE" 2>&1; then
@@ -204,12 +221,14 @@ fi
 # Step 4: Download local media (images, avatars, videos)
 if [[ "$NO_MEDIA" -eq 0 ]]; then
   log "Step 4: Downloading local media assets (limit=$MEDIA_LIMIT)..."
+  write_status "running" "正在下载新媒体资源…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
   (cd "$CLI_DIR" && node dist/cli.js fetch-media --limit "$MEDIA_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: fetch-media returned non-zero (non-fatal)."
 fi
 
 # Step 5: Pre-fetch uncached X Articles into persistent cache
 if [[ "$NO_ARTICLES" -eq 0 && "$ARTICLE_LIMIT" -gt 0 ]]; then
   log "Step 5: Pre-fetching up to $ARTICLE_LIMIT uncached X Articles..."
+  write_status "running" "正在缓存 X 长文…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
   (cd "$VIEWER_DIR" && npm run --silent prefetch:articles -- --limit "$ARTICLE_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: prefetch:articles had errors (non-fatal)."
 fi
 

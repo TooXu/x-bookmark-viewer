@@ -13,6 +13,8 @@ import {
   Loader2,
   Globe,
   RefreshCw,
+  Copy,
+  Check,
 } from "lucide-react";
 import type { BookmarkItem, MatchField, SortMode } from "../lib/types";
 import { fmtNum, formatMinute, formatTime, linkify } from "../lib/utils";
@@ -57,7 +59,65 @@ export function BookmarkCard({
   const [expanded, setExpanded] = useState(false);
   const [articleLoading, setArticleLoading] = useState(false);
   const [articleContent, setArticleContent] = useState<ArticleData | null>(null);
+  const [copied, setCopied] = useState(false);
   const cardRef = useRef<HTMLElement>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  const tweetUrl =
+    bm.url ||
+    (bm.authorHandle
+      ? `https://x.com/${bm.authorHandle}/status/${bm.id}`
+      : `https://x.com/i/web/status/${bm.id}`);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyLink = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      let ok = false;
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(tweetUrl);
+          ok = true;
+        }
+      } catch {
+        // Fall back to execCommand below
+      }
+      if (!ok) {
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = tweetUrl;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          ta.style.pointerEvents = "none";
+          document.body.appendChild(ta);
+          ta.select();
+          ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+        } catch {
+          ok = false;
+        }
+      }
+      if (ok) {
+        setCopied(true);
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopied(false);
+          copyTimerRef.current = null;
+        }, 1800);
+      }
+    },
+    [tweetUrl]
+  );
 
   const articleLink = bm.links.find((l) => l.includes("/i/article/"));
   const externalLinks = bm.links.filter((l) => !l.includes("/i/article/"));
@@ -443,8 +503,26 @@ export function BookmarkCard({
               );
             })}
 
+          <button
+            type="button"
+            onClick={handleCopyLink}
+            title={copied ? "已复制链接" : "复制链接"}
+            aria-label={copied ? "已复制推文链接" : "复制推文链接"}
+            className={`inline-flex items-center justify-center p-1.5 rounded-lg cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
+              copied
+                ? "text-emerald-600 bg-emerald-50"
+                : "text-slate-500 hover:text-blue-600 hover:bg-slate-100/80"
+            }`}
+          >
+            {copied ? (
+              <Check size={13} className="shrink-0" />
+            ) : (
+              <Copy size={13} className="shrink-0" />
+            )}
+          </button>
+
           <a
-            href={bm.url}
+            href={tweetUrl}
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}

@@ -99,6 +99,15 @@ export interface SyncStatusResponse {
   message?: string;
   cookieFileExists: boolean;
   cookieUpdatedAt: string | null;
+  canTriggerSync?: boolean;
+}
+
+export interface SyncTriggerResponse {
+  triggered: boolean;
+  alreadyRunning: boolean;
+  mode?: "quick" | "full";
+  syncStatus?: SyncStatusResponse;
+  error?: string;
 }
 
 export interface PreviewData {

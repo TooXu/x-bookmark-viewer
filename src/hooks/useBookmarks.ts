@@ -48,6 +48,7 @@ export function useBookmarks() {
     link: 0,
   });
   const [topicCounts, setTopicCounts] = useState<Record<string, number>>({});
+  const [refreshTick, setRefreshTick] = useState(0);
   const abortRef = useRef<AbortController | null>(null);
 
   // Debounce search text to avoid firing a network request on every single keystroke
@@ -117,8 +118,13 @@ export function useBookmarks() {
     filters.type,
     filters.sort,
     filters.topics,
+    refreshTick,
     fetchBookmarks,
   ]);
+
+  const refresh = useCallback(() => {
+    setRefreshTick((t) => t + 1);
+  }, []);
 
   const updateFilters = useCallback((patch: Partial<BookmarkFilters>) => {
     setFilters((prev) => {
@@ -179,33 +185,45 @@ export function useBookmarks() {
     toggleTopic,
     resetFilters,
     setPage,
+    refresh,
   };
 }
 
 export function useFacets() {
   const [facets, setFacets] = useState<FacetsResponse | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     fetch("/api/bookmarks/facets")
       .then((r) => r.json())
       .then(setFacets)
       .catch(() => {});
+  }, [refreshTick]);
+
+  const refresh = useCallback(() => {
+    setRefreshTick((t) => t + 1);
   }, []);
 
-  return facets;
+  return { facets, refresh };
 }
 
 export function useStats() {
   const [stats, setStats] = useState<StatsResponse | null>(null);
   const [loading, setLoading] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     setLoading(true);
     fetch("/api/stats")
       .then((r) => r.json())
       .then(setStats)
+      .catch(() => {})
       .finally(() => setLoading(false));
+  }, [refreshTick]);
+
+  const refresh = useCallback(() => {
+    setRefreshTick((t) => t + 1);
   }, []);
 
-  return { stats, loading };
+  return { stats, loading, refresh };
 }

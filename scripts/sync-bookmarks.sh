@@ -17,6 +17,7 @@ VIEWER_DIR="${X_VIEWER_DIR:-$HOME/MyWork/x-bookmark-viewer}"
 SKILL_SCRIPTS="$HOME/.agents/skills/x-bookmarks-fetcher/scripts"
 DATA_DIR="$HOME/.fieldtheory/bookmarks"
 JSONL_FILE="$DATA_DIR/bookmarks.jsonl"
+STATUS_FILE="$DATA_DIR/sync-status.json"
 COOKIE_FILE="$HOME/.bookmark-viewer-cookies"
 TMP_COOKIES="/tmp/x_cookies.txt"
 TMP_BEARER="/tmp/_bearer.txt"
@@ -110,8 +111,53 @@ acquire_lock() {
   exit 1
 }
 
+FINAL_STATUS_WRITTEN=0
+STARTED_AT=""
+BEFORE_COUNT=0
+REMOTE_ONLY="null"
+
+write_status() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    return 0
+  fi
+  local status="$1"
+  local message="${2:-}"
+  local before="${3:-0}"
+  local after="${4:-0}"
+  local remote_only="${5:-null}"
+  local finished_at="${6:-}"
+  if [[ "$status" != "running" ]]; then
+    FINAL_STATUS_WRITTEN=1
+  fi
+  python3 - "$STATUS_FILE" "$status" "$message" "${STARTED_AT:-$(date -u '+%Y-%m-%dT%H:%M:%SZ')}" "$finished_at" "$before" "$after" "$remote_only" <<'PY'
+import json, os, sys
+path, status, msg, started, finished, before, after, ro = sys.argv[1:9]
+data = {
+    "status": status,
+    "startedAt": started,
+    "finishedAt": finished or None,
+    "beforeCount": int(before),
+    "afterCount": int(after),
+    "delta": int(after) - int(before),
+    "remoteOnly": None if ro in ("", "null", "None", "?") else int(ro),
+    "host": "Mac",
+    "message": msg,
+}
+tmp = f"{path}.tmp-{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+os.replace(tmp, path)
+PY
+}
+
 cleanup() {
+  local rc=$?
   rm -f "$TMP_COOKIES" "/tmp/x_sync_cli_out.txt" "/tmp/x_vps_dryrun.json"
+  if [[ "$DRY_RUN" -eq 0 && "$FINAL_STATUS_WRITTEN" -eq 0 && -n "$STARTED_AT" ]]; then
+    local now_count="$BEFORE_COUNT"
+    [[ -f "$JSONL_FILE" ]] && now_count="$(wc -l < "$JSONL_FILE" | tr -d ' ')"
+    write_status "error" "同步过程中意外中断 (exit $rc)，请查看日志" "$BEFORE_COUNT" "$now_count" "$REMOTE_ONLY" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" || true
+  fi
   rm -rf "$LOCK_DIR"
 }
 acquire_lock
@@ -187,6 +233,7 @@ PY
 
   if [[ -z "$CT0" || -z "$AUTH_TOKEN" ]]; then
     log "ERROR: Missing valid X cookies (ct0 / auth_token)."
+    write_status "cookie_expired" "缺少有效的 X Cookie，请手动运行 x-sync --refresh-cookies" "$BEFORE_COUNT" "$BEFORE_COUNT" "null" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     notify_error "缺少有效的 X Cookie，请手动运行 x-sync --refresh-cookies"
     return 1
   fi
@@ -202,19 +249,22 @@ log "========== X Bookmarks Sync Start =========="
 log "Mode: dry_run=$DRY_RUN quick=$QUICK local_only=$LOCAL_ONLY media=$((1-NO_MEDIA)) articles=$((1-NO_ARTICLES)) verify=$((1-NO_VERIFY))"
 log "Proxy: ${PROXY_URL:-none}"
 
+BEFORE_COUNT=0
+if [[ -f "$JSONL_FILE" ]]; then
+  BEFORE_COUNT="$(wc -l < "$JSONL_FILE" | tr -d ' ')"
+fi
+STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+write_status "running" "正在准备同步 X 书签…" "$BEFORE_COUNT" "$BEFORE_COUNT" "null" ""
+
 # Check prerequisites
 if [[ ! -f "$CLI_DIR/dist/cli.js" ]]; then
   log "ERROR: fieldtheory-cli build not found at $CLI_DIR/dist/cli.js"
+  write_status "error" "未找到 fieldtheory-cli 构建产物" "$BEFORE_COUNT" "$BEFORE_COUNT" "null" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   exit 1
 fi
 
 load_cookies
 extract_bearer
-
-BEFORE_COUNT=0
-if [[ -f "$JSONL_FILE" ]]; then
-  BEFORE_COUNT="$(wc -l < "$JSONL_FILE" | tr -d ' ')"
-fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   log "[dry-run] Local JSONL count: $BEFORE_COUNT"
@@ -265,12 +315,15 @@ run_cli_sync() {
 }
 
 log "Step 1: Running incremental bookmark sync..."
+write_status "running" "正在增量拉取 X 书签…" "$BEFORE_COUNT" "$BEFORE_COUNT" "null" ""
 if ! run_cli_sync; then
   log "Sync failed (possible expired cookies). Attempting Chrome cookie refresh & retry..."
+  write_status "running" "尝试刷新 Chrome Cookie 后重试…" "$BEFORE_COUNT" "$BEFORE_COUNT" "null" ""
   if refresh_chrome_cookies && load_cookies && run_cli_sync; then
     log "Retry succeeded after refreshing cookies."
   else
     log "ERROR: Bookmark sync failed even after retry."
+    write_status "cookie_expired" "X 书签同步失败，请检查代理或刷新 Chrome Cookie" "$BEFORE_COUNT" "$BEFORE_COUNT" "null" "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
     notify_error "X 书签同步失败，请检查代理或刷新 Chrome Cookie"
     exit 1
   fi
@@ -278,20 +331,26 @@ fi
 
 # Step 2: Rebuild SQLite index so coverage script reads latest data
 log "Step 2: Updating SQLite search index..."
+MID_COUNT="$BEFORE_COUNT"
+[[ -f "$JSONL_FILE" ]] && MID_COUNT="$(wc -l < "$JSONL_FILE" | tr -d ' ')"
+write_status "running" "正在更新搜索索引…" "$BEFORE_COUNT" "$MID_COUNT" "null" ""
 (cd "$CLI_DIR" && node dist/cli.js index) >>"$LOG_FILE" 2>&1
 
 # Step 3: Independent coverage verification + automatic rebuild on gap
 if [[ "$NO_VERIFY" -eq 0 && -f "$SKILL_SCRIPTS/verify_sync_coverage.py" ]]; then
   log "Step 3: Verifying sync coverage against remote X timeline..."
+  write_status "running" "正在校验同步完整性…" "$BEFORE_COUNT" "$MID_COUNT" "null" ""
   if python3 "$SKILL_SCRIPTS/verify_sync_coverage.py" ${PROXY_URL:+--proxy "$PROXY_URL"} >>"$LOG_FILE" 2>&1; then
     REMOTE_ONLY="$(python3 -c 'import json; d=json.load(open("/tmp/x_bookmarks_coverage.json")); print(len(d.get("remote_only", [])))' 2>/dev/null || echo 0)"
     log "Coverage check: remote_only=$REMOTE_ONLY"
     if [[ "$REMOTE_ONLY" -gt 0 ]]; then
       log "Detected $REMOTE_ONLY missing bookmark(s) — running full --rebuild..."
+      write_status "running" "检测到缺失 ${REMOTE_ONLY} 条，正在补抓…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
       (cd "$CLI_DIR" && node dist/cli.js sync --rebuild --yes --no-media --cookies "$CT0" "$AUTH_TOKEN") >>"$LOG_FILE" 2>&1
       (cd "$CLI_DIR" && node dist/cli.js index) >>"$LOG_FILE" 2>&1
       python3 "$SKILL_SCRIPTS/verify_sync_coverage.py" ${PROXY_URL:+--proxy "$PROXY_URL"} >>"$LOG_FILE" 2>&1 || true
       REMOTE_ONLY_AFTER="$(python3 -c 'import json; d=json.load(open("/tmp/x_bookmarks_coverage.json")); print(len(d.get("remote_only", [])))' 2>/dev/null || echo "?")"
+      [[ "$REMOTE_ONLY_AFTER" =~ ^[0-9]+$ ]] && REMOTE_ONLY="$REMOTE_ONLY_AFTER"
       log "Post-rebuild coverage check: remote_only=$REMOTE_ONLY_AFTER"
     fi
   else
@@ -304,6 +363,7 @@ fi
 # Step 4: Download new media assets locally (for /api/media fast local serving)
 if [[ "$NO_MEDIA" -eq 0 ]]; then
   log "Step 4: Fetching new media assets locally..."
+  write_status "running" "正在下载新媒体资源…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
   (cd "$CLI_DIR" && node dist/cli.js fetch-media) >>"$LOG_FILE" 2>&1 || log "WARNING: fetch-media returned non-zero (non-fatal)."
 else
   log "Step 4: Media fetch skipped."
@@ -312,6 +372,7 @@ fi
 # Step 5: Pre-fetch uncached X Articles into persistent cache (for full-text search)
 if [[ "$NO_ARTICLES" -eq 0 && "$ARTICLE_LIMIT" -gt 0 && -f "$VIEWER_DIR/scripts/prefetch-articles.ts" ]]; then
   log "Step 5: Pre-fetching up to $ARTICLE_LIMIT uncached X Articles..."
+  write_status "running" "正在缓存 X 长文…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
   (cd "$VIEWER_DIR" && npm run --silent prefetch:articles -- --limit "$ARTICLE_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: article prefetch had errors (non-fatal)."
 else
   log "Step 5: X Article pre-fetch skipped."
@@ -358,4 +419,6 @@ if nc -z 127.0.0.1 8744 >/dev/null 2>&1; then
   log "Step 7: Local viewer active on :8744 (hot-reloaded total=$LOCAL_TOTAL)."
 fi
 
+FINISHED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+write_status "ok" "同步成功 (+${DELTA})" "$BEFORE_COUNT" "$AFTER_COUNT" "$REMOTE_ONLY" "$FINISHED_AT"
 log "========== X Bookmarks Sync Complete =========="
