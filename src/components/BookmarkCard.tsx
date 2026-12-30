@@ -20,6 +20,8 @@ import {
   Folder,
   Brain,
   Quote,
+  Image as ImageIcon,
+  Film,
 } from "lucide-react";
 import type { BookmarkItem, CollectionFacet, MatchField, SortMode } from "../lib/types";
 import { fmtNum, formatMinute, formatTime, linkify } from "../lib/utils";
@@ -54,6 +56,7 @@ interface ArticleData {
 
 const MATCH_LABELS: Partial<Record<MatchField, string>> = {
   note: "个人笔记",
+  aiSummary: "AI 总结",
   customTag: "自定义标签",
   quoted: "引用推文",
   article: "长文全文",
@@ -87,6 +90,8 @@ export function BookmarkCard({
   const [articleContent, setArticleContent] = useState<ArticleData | null>(null);
   const [copied, setCopied] = useState(false);
   const [starBusy, setStarBusy] = useState(false);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
   const cardRef = useRef<HTMLElement>(null);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -205,6 +210,39 @@ export function BookmarkCard({
     }
   }, [articleLink, articleContent, articleLoading, fetchArticle]);
 
+  const handleQuickAiSummary = useCallback(
+    async (e: React.MouseEvent) => {
+      e.stopPropagation();
+      if (aiBusy) return;
+      if (bm.aiSummary) {
+        openCard();
+        return;
+      }
+      setAiBusy(true);
+      setAiError(null);
+      try {
+        const res = await fetch(`/api/ai-summary/bookmarks/${encodeURIComponent(bm.id)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.aiSummary) {
+          setAiError(data.message || "生成 AI 总结失败");
+          return;
+        }
+        onPatched?.(bm.id, { aiSummary: data.aiSummary });
+        onKnowledgeMutated?.();
+        openCard();
+      } catch {
+        setAiError("网络错误，无法生成 AI 总结");
+      } finally {
+        setAiBusy(false);
+      }
+    },
+    [aiBusy, bm.aiSummary, bm.id, onPatched, onKnowledgeMutated, openCard]
+  );
+
   const handleCardClick = () => {
     if (!expanded) {
       openCard();
@@ -233,7 +271,8 @@ export function BookmarkCard({
   const hasCollapsedKnowledgeStrip =
     !expanded &&
     Boolean(
-      bm.note ||
+      bm.aiSummary ||
+        bm.note ||
         bm.summary ||
         (bm.customTags && bm.customTags.length > 0) ||
         (bm.collections && bm.collections.length > 0) ||
@@ -508,6 +547,37 @@ export function BookmarkCard({
       {/* Collapsed Personal Knowledge Summary Strip */}
       {hasCollapsedKnowledgeStrip && (
         <div className="mt-2.5 pt-2 border-t border-slate-100 space-y-1.5">
+          {bm.aiSummary && (
+            <div className="flex items-start gap-1.5 text-xs text-purple-950 bg-purple-50/70 border border-purple-200/75 rounded-lg px-2.5 py-1.5">
+              <Sparkles size={13} className="text-purple-600 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 space-y-1">
+                <span className="line-clamp-2 leading-relaxed font-medium">
+                  {bm.aiSummary.oneLiner}
+                </span>
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-purple-700/90">
+                  {bm.aiSummary.inputSources.some((s) => s.startsWith("video(")) && (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full bg-white/80 border border-purple-200/70">
+                      <Film size={9} /> 已看视频
+                    </span>
+                  )}
+                  {bm.aiSummary.imageCount > 0 && (
+                    <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded-full bg-white/80 border border-purple-200/70">
+                      <ImageIcon size={9} /> 含 {bm.aiSummary.imageCount} 图
+                    </span>
+                  )}
+                  {(bm.aiSummary.keywords || []).slice(0, 3).map((kw) => (
+                    <span
+                      key={kw}
+                      className="px-1.5 py-0.2 rounded-full bg-white/70 border border-purple-200/60"
+                    >
+                      {kw}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           {(bm.summary || bm.note) && (
             <div className="flex items-start gap-1.5 text-xs text-emerald-900 bg-emerald-50/60 border border-emerald-200/70 rounded-lg px-2.5 py-1.5">
               <StickyNote size={13} className="text-emerald-600 shrink-0 mt-0.5" />
@@ -626,6 +696,23 @@ export function BookmarkCard({
         </div>
       )}
 
+      {/* Inline quick AI summary error (when collapsed) */}
+      {!expanded && aiError && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="mt-2.5 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-700 flex items-center justify-between gap-2"
+        >
+          <span className="truncate">{aiError}</span>
+          <button
+            type="button"
+            onClick={() => setAiError(null)}
+            className="text-rose-500 hover:text-rose-800 shrink-0 cursor-pointer text-[11px]"
+          >
+            关闭
+          </button>
+        </div>
+      )}
+
       {/* Sticky Footer */}
       <div
         className={`flex flex-wrap items-center justify-between gap-2 mt-3 ${
@@ -649,7 +736,7 @@ export function BookmarkCard({
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center justify-end gap-1.5 ml-auto">
           {!expanded &&
             visibleTopics.map((topic) => {
               const active = activeTopics.includes(topic);
@@ -671,6 +758,30 @@ export function BookmarkCard({
                 </button>
               );
             })}
+
+          <button
+            type="button"
+            disabled={aiBusy}
+            onClick={handleQuickAiSummary}
+            title={bm.aiSummary ? "查看完整 AI 多模态总结" : "使用 Gemini 生成多模态 AI 总结"}
+            className={`inline-flex items-center gap-1 text-xs font-medium px-2 py-1 rounded-lg border whitespace-nowrap cursor-pointer transition-colors duration-150 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500/30 ${
+              bm.aiSummary
+                ? "bg-purple-50 border-purple-200/80 text-purple-700 hover:bg-purple-100/70"
+                : "bg-slate-50 border-slate-200/80 text-slate-600 hover:bg-purple-50 hover:border-purple-200 hover:text-purple-700"
+            }`}
+          >
+            {aiBusy ? (
+              <>
+                <Loader2 size={12} className="animate-spin text-purple-600 shrink-0" />
+                <span>总结中…</span>
+              </>
+            ) : (
+              <>
+                <Sparkles size={12} className={bm.aiSummary ? "text-purple-600 shrink-0" : "shrink-0"} />
+                <span>{bm.aiSummary ? "AI 总结" : "AI 总结"}</span>
+              </>
+            )}
+          </button>
 
           <button
             type="button"
