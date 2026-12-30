@@ -2,7 +2,7 @@ import crypto from "crypto";
 import fs from "fs";
 import { NextFunction, Request, Response, Router } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { createXBookmarksMcpServer } from "../../mcp/server.js";
+import { createXBookmarksMcpServer, McpAccessLevel } from "../../mcp/server.js";
 
 const MIN_TOKEN_LENGTH = 32;
 const AUTH_FAIL_WINDOW_MS = 10 * 60 * 1000;
@@ -10,10 +10,7 @@ const MAX_AUTH_FAILS_PER_WINDOW = 20;
 const MAX_TRACKED_IPS = 1000;
 
 const authFailuresByIp = new Map<string, number[]>();
-
-let cachedTokenFilePath = "";
-let cachedTokenFileMtimeMs = -1;
-let cachedTokenFromFile: string | null = null;
+const tokenFileCache = new Map<string, { mtimeMs: number; token: string | null }>();
 
 export function isRemoteMcpEnabled(): boolean {
   const v = (process.env.X_MCP_ENABLED || "").trim().toLowerCase();
@@ -23,8 +20,9 @@ export function isRemoteMcpEnabled(): boolean {
 function readTokenFromFile(filePath: string): string | null {
   try {
     const st = fs.statSync(filePath);
-    if (filePath === cachedTokenFilePath && st.mtimeMs === cachedTokenFileMtimeMs) {
-      return cachedTokenFromFile;
+    const cached = tokenFileCache.get(filePath);
+    if (cached && cached.mtimeMs === st.mtimeMs) {
+      return cached.token;
     }
     const raw = fs.readFileSync(filePath, "utf-8");
     const token =
@@ -32,14 +30,11 @@ function readTokenFromFile(filePath: string): string | null {
         .split(/\r?\n/)
         .map((line) => line.trim())
         .find((line) => line.length > 0 && !line.startsWith("#")) || "";
-    cachedTokenFilePath = filePath;
-    cachedTokenFileMtimeMs = st.mtimeMs;
-    cachedTokenFromFile = token.length >= MIN_TOKEN_LENGTH ? token : null;
-    return cachedTokenFromFile;
+    const resolved = token.length >= MIN_TOKEN_LENGTH ? token : null;
+    tokenFileCache.set(filePath, { mtimeMs: st.mtimeMs, token: resolved });
+    return resolved;
   } catch {
-    cachedTokenFilePath = filePath;
-    cachedTokenFileMtimeMs = -1;
-    cachedTokenFromFile = null;
+    tokenFileCache.set(filePath, { mtimeMs: -1, token: null });
     return null;
   }
 }
@@ -50,6 +45,18 @@ export function resolveMcpAuthToken(): string | null {
     return fromEnv.length >= MIN_TOKEN_LENGTH ? fromEnv : null;
   }
   const tokenFile = (process.env.X_MCP_AUTH_TOKEN_FILE || "").trim();
+  if (tokenFile) {
+    return readTokenFromFile(tokenFile);
+  }
+  return null;
+}
+
+export function resolveMcpReadonlyToken(): string | null {
+  const fromEnv = (process.env.X_MCP_READONLY_TOKEN || "").trim();
+  if (fromEnv) {
+    return fromEnv.length >= MIN_TOKEN_LENGTH ? fromEnv : null;
+  }
+  const tokenFile = (process.env.X_MCP_READONLY_TOKEN_FILE || "").trim();
   if (tokenFile) {
     return readTokenFromFile(tokenFile);
   }
@@ -161,6 +168,7 @@ router.use((req: Request, res: Response, next: NextFunction) => {
   }
 
   const expectedToken = resolveMcpAuthToken();
+  const readonlyToken = resolveMcpReadonlyToken();
   if (!expectedToken) {
     sendJsonRpcError(
       res,
@@ -181,18 +189,30 @@ router.use((req: Request, res: Response, next: NextFunction) => {
 
   const authHeader = req.header("authorization") || "";
   const match = authHeader.match(/^Bearer\s+(\S+)$/i);
-  if (!match || !constantTimeTokenMatch(match[1], expectedToken)) {
+  const provided = match ? match[1] : "";
+
+  let accessLevel: McpAccessLevel | null = null;
+  if (provided && constantTimeTokenMatch(provided, expectedToken)) {
+    accessLevel = "full";
+  } else if (provided && readonlyToken && constantTimeTokenMatch(provided, readonlyToken)) {
+    accessLevel = "readonly";
+  }
+
+  if (!accessLevel) {
     recordAuthFailure(clientIp, now);
     res.setHeader("WWW-Authenticate", 'Bearer realm="x-bookmarks-mcp"');
     sendJsonRpcError(res, 401, -32000, "Unauthorized: valid Bearer token required");
     return;
   }
 
+  res.locals.mcpAccessLevel = accessLevel;
   next();
 });
 
 router.post("/", async (req: Request, res: Response) => {
-  const server = createXBookmarksMcpServer({ runtime: "http" });
+  const accessLevel: McpAccessLevel =
+    res.locals.mcpAccessLevel === "readonly" ? "readonly" : "full";
+  const server = createXBookmarksMcpServer({ runtime: "http", accessLevel });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
     enableJsonResponse: true,

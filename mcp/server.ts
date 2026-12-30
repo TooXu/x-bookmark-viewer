@@ -26,9 +26,11 @@ import {
 } from "../server/lib/knowledge-store.js";
 
 export type McpRuntime = "stdio" | "http";
+export type McpAccessLevel = "full" | "readonly";
 
 export interface CreateMcpServerOptions {
   runtime?: McpRuntime;
+  accessLevel?: McpAccessLevel;
 }
 
 const TOPIC_HINT =
@@ -91,7 +93,9 @@ function formatStoreError(err: unknown) {
 
 export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}): McpServer {
   const runtime: McpRuntime = options.runtime ?? "stdio";
-  const learningMode = isLearningEnabled();
+  const accessLevel: McpAccessLevel = options.accessLevel ?? "full";
+  const isReadOnlyAccess = accessLevel === "readonly";
+  const learningMode = !isReadOnlyAccess && isLearningEnabled();
 
   function maybeBackgroundSync(): void {
     if (runtime === "stdio") {
@@ -137,9 +141,13 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
     "回答用户问题时建议采用两步渐进检索：",
     "1) 先用 xbookmarks_search（支持自然语言拆词 BM25 软匹配，也支持 author:/domain:/topic:/type:/-排除/\"短语\"）或 xbookmarks_browse 找到最相关的候选书签；",
     "2) 对最相关的 2~5 条调用 xbookmarks_get 拉取完整推文、引用推文和 X 长文正文，再结合积累给出综合回答，并附上作者 @handle 与原推链接。",
-    runtime === "http"
-      ? "若用户提到刚收藏的推文不在库里，可调用 xbookmarks_sync(mode='remote_sync_and_pull') 触发服务端立即从 X 同步最新收藏。"
-      : "若用户提到刚收藏的推文不在库里，可调用 xbookmarks_sync 拉取 VPS 最新数据或触发 VPS 立即同步。",
+    ...(isReadOnlyAccess
+      ? ["当前连接为只读模式（仅可检索、浏览和阅读书签，不写入个人学习记忆，不触发远端同步）。"]
+      : [
+          runtime === "http"
+            ? "若用户提到刚收藏的推文不在库里，可调用 xbookmarks_sync(mode='remote_sync_and_pull') 触发服务端立即从 X 同步最新收藏。"
+            : "若用户提到刚收藏的推文不在库里，可调用 xbookmarks_sync 拉取 VPS 最新数据或触发 VPS 立即同步。",
+        ]),
   ];
 
   if (learningMode) {
@@ -817,7 +825,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
     async (params) => {
       maybeBackgroundSync();
       const overview = getKnowledgeOverview();
-      const learning = getLearningStats();
+      const learning = isReadOnlyAccess ? null : getLearningStats();
 
       if (params.response_format === "json") {
         return {
@@ -862,38 +870,40 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
     }
   );
 
-  // 5. xbookmarks_sync
-  server.registerTool(
-    "xbookmarks_sync",
-    {
-      title: runtime === "http" ? "Sync X Bookmarks on Server" : "Sync X Bookmarks Knowledge from VPS",
-      description:
-        runtime === "http"
-          ? `刷新服务端 X 书签索引或触发立即同步：
+  // 5. xbookmarks_sync (omitted in readonly access mode)
+  if (!isReadOnlyAccess) {
+    server.registerTool(
+      "xbookmarks_sync",
+      {
+        title: runtime === "http" ? "Sync X Bookmarks on Server" : "Sync X Bookmarks Knowledge from VPS",
+        description:
+          runtime === "http"
+            ? `刷新服务端 X 书签索引或触发立即同步：
 - mode="pull"（默认，即时）：刷新服务端内存检索索引；
 - mode="remote_sync_and_pull"（约 15~25 秒）：触发 VPS 立即从 X 同步最新收藏与长文缓存，完成后刷新索引。`
-          : `刷新本地上游书签数据（跳过 3GB+ 媒体目录，仅拉取推文 JSONL 与 X 长文/预览缓存；不外发任何 002 本机个人学习数据）：
+            : `刷新本地上游书签数据（跳过 3GB+ 媒体目录，仅拉取推文 JSONL 与 X 长文/预览缓存；不外发任何 002 本机个人学习数据）：
 - mode="pull"（默认，约 1~2 秒）：从 VPS 增量拉取最新书签和长文缓存；
 - mode="remote_sync_and_pull"（约 15~25 秒）：先触发 VPS 立即从 X 同步最新收藏，完成后再拉回本地。`,
-      inputSchema: {
-        mode: z.enum(["pull", "remote_sync_and_pull"]).default("pull"),
+        inputSchema: {
+          mode: z.enum(["pull", "remote_sync_and_pull"]).default("pull"),
+        },
+        annotations: {
+          readOnlyHint: false,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: true,
+        },
       },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: true,
-      },
-    },
-    async (params) => {
-      const result =
-        runtime === "http" ? await syncLocalServer(params.mode) : await syncFromVps(params.mode);
-      return {
-        isError: !result.ok,
-        content: [{ type: "text", text: result.message }],
-      };
-    }
-  );
+      async (params) => {
+        const result =
+          runtime === "http" ? await syncLocalServer(params.mode) : await syncFromVps(params.mode);
+        return {
+          isError: !result.ok,
+          content: [{ type: "text", text: result.message }],
+        };
+      }
+    );
+  }
 
   // === 002 Interaction Learning Tools (only registered when X_LEARNING_MODE=1) ===
   if (learningMode) {

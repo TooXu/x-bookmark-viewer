@@ -16,13 +16,13 @@
 | 变量名 | 值 | 说明 |
 | --- | --- | --- |
 | `X_BOOKMARKS_MCP_URL` | `<X_BOOKMARKS_MCP_URL>` | 远程 Streamable HTTP MCP 端点（例如 `https://your-domain.example/mcp`） |
-| `X_BOOKMARKS_MCP_TOKEN` | `<X_BOOKMARKS_MCP_TOKEN>` | 服务端 256-bit Bearer Token（放进 `Authorization: Bearer <token>`） |
-| `CF_ACCESS_CLIENT_ID` | `<CF_ACCESS_CLIENT_ID>` | （若启用 Cloudflare Access Service Token）`CF-Access-Client-Id` 请求头；未启用可留空并省略该 Header |
-| `CF_ACCESS_CLIENT_SECRET` | `<CF_ACCESS_CLIENT_SECRET>` | （若启用 Cloudflare Access Service Token）`CF-Access-Client-Secret` 请求头；未启用可留空并省略该 Header |
+| `X_BOOKMARKS_MCP_TOKEN` | `<X_BOOKMARKS_MCP_TOKEN>` | 服务端 256-bit Bearer Token（放进 `Authorization: Bearer <token>`）；支持区分**主全权令牌**（7 工具，含学习沉淀与同步）与**独立只读令牌**（`X_MCP_READONLY_TOKEN_FILE`，仅暴露 4 个只读检索工具，适合第三方单密钥平台如 Muse） |
+| `CF_ACCESS_CLIENT_ID` | `<CF_ACCESS_CLIENT_ID>` | 可选：仅当 `/mcp` 启用了 Cloudflare Access Service Token 时填写；若 `/mcp` 已单独 Bypass（Web 端仍保持 Access 登录保护），留空并省略该 Header |
+| `CF_ACCESS_CLIENT_SECRET` | `<CF_ACCESS_CLIENT_SECRET>` | 可选：同上；单 Bearer 模式留空并省略该 Header |
 
-> **鉴权说明**：
-> - 仅填写 `X_BOOKMARKS_MCP_TOKEN` 时，客户端仅发送 `Authorization: Bearer <X_BOOKMARKS_MCP_TOKEN>`。
-> - 同时填写 `CF_ACCESS_CLIENT_ID` 与 `CF_ACCESS_CLIENT_SECRET` 时，客户端需在每次请求中同时发送上述 3 个 Header（双重认证：Cloudflare Access Service Auth + 服务端 Bearer Token）。
+> **鉴权模式说明**：
+> - **单 Bearer 模式（推荐，兼容单密钥安全库）**：在 Cloudflare Access 中保持主站 `/` 人类登录保护，仅对 `/mcp` 子路径挂载 Bypass 策略；客户端只需发送 `Authorization: Bearer <X_BOOKMARKS_MCP_TOKEN>` 1 个 Header。服务端支持同时配置主令牌（`X_MCP_AUTH_TOKEN_FILE`）与独立只读令牌（`X_MCP_READONLY_TOKEN_FILE`），实现最小权限隔离与独立吊销。
+> - **双重认证模式（3 Header）**：若 `/mcp` 同时启用了 Cloudflare Access Service Auth，则客户端需同时发送 `Authorization`、`CF-Access-Client-Id` 与 `CF-Access-Client-Secret` 3 个 Header。
 
 ---
 

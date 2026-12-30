@@ -113,6 +113,10 @@ async function runTests() {
   const tokenFile = path.join(tmpDir, "mcp-token");
   fs.writeFileSync(tokenFile, `${token}\n`, { mode: 0o600 });
 
+  const readonlyToken = crypto.randomBytes(32).toString("hex");
+  const readonlyTokenFile = path.join(tmpDir, "mcp-readonly-token");
+  fs.writeFileSync(readonlyTokenFile, `${readonlyToken}\n`, { mode: 0o600 });
+
   const port = await getFreePort();
   const baseUrl = `http://127.0.0.1:${port}/mcp`;
   const { proc, stderrBuf } = startServer({
@@ -123,6 +127,7 @@ async function runTests() {
     X_MCP_ENABLED: "1",
     X_LEARNING_MODE: "1",
     X_MCP_AUTH_TOKEN_FILE: tokenFile,
+    X_MCP_READONLY_TOKEN_FILE: readonlyTokenFile,
   });
 
   let passed = 0;
@@ -389,6 +394,79 @@ async function runTests() {
         assert.equal(r.status, 503);
       } finally {
         await stopServer(s2.proc);
+      }
+    });
+
+    await check("8. Dedicated read-only Bearer token exposes strictly 4 read-only tools with zero writes", async () => {
+      const roTransport = new StreamableHTTPClientTransport(new URL(baseUrl), {
+        requestInit: {
+          headers: { Authorization: `Bearer ${readonlyToken}` },
+        },
+      });
+      const roClient = new Client({ name: "readonly-client", version: "1.0.0" });
+      await roClient.connect(roTransport);
+      try {
+        const listed = await roClient.listTools();
+        const names = listed.tools.map((t) => t.name).sort();
+        assert.deepEqual(names, [
+          "xbookmarks_browse",
+          "xbookmarks_get",
+          "xbookmarks_overview",
+          "xbookmarks_search",
+        ]);
+        for (const t of listed.tools) {
+          assert.equal(t.annotations?.readOnlyHint, true, `${t.name} must be readOnlyHint=true in readonly mode`);
+        }
+
+        const searchRes = await roClient.callTool({
+          name: "xbookmarks_search",
+          arguments: { query: "SQLite", response_format: "json" },
+        });
+        const payload = JSON.parse(searchRes.content[0].text);
+        assert.equal(payload.total, 1);
+        assert.equal(payload.memory, undefined, "Read-only client must not receive private learning memory");
+        assert.equal(payload.trace, undefined, "Read-only client must not write interaction traces");
+
+        const ovRes = JSON.parse(
+          (
+            await roClient.callTool({
+              name: "xbookmarks_overview",
+              arguments: { response_format: "json" },
+            })
+          ).content[0].text
+        );
+        assert.equal(ovRes.totalBookmarks, 2);
+        assert.equal(ovRes.learning, undefined);
+
+        let blockedLearn = false;
+        try {
+          const res = await roClient.callTool({
+            name: "xbookmarks_learn",
+            arguments: { action: "record", request_id: "req_ro_blocked", turns: [{ kind: "question", summary: "hi" }] },
+          });
+          if (res.isError && /not found/i.test(res.content?.[0]?.text || "")) {
+            blockedLearn = true;
+          }
+        } catch (err) {
+          if (/not found/i.test(String(err))) blockedLearn = true;
+        }
+        assert.equal(blockedLearn, true, "Read-only client must be rejected when calling xbookmarks_learn");
+
+        let blockedSync = false;
+        try {
+          const res = await roClient.callTool({
+            name: "xbookmarks_sync",
+            arguments: { mode: "pull" },
+          });
+          if (res.isError && /not found/i.test(res.content?.[0]?.text || "")) {
+            blockedSync = true;
+          }
+        } catch (err) {
+          if (/not found/i.test(String(err))) blockedSync = true;
+        }
+        assert.equal(blockedSync, true, "Read-only client must be rejected when calling xbookmarks_sync");
+      } finally {
+        await roClient.close();
       }
     });
 
