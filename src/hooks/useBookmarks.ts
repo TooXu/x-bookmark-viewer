@@ -21,6 +21,7 @@ export interface BookmarkFilters {
   sort: SortMode;
   starred: boolean;
   hasNote: boolean;
+  hasAiSummary: boolean;
   hasLearning: boolean;
   readStatus: "" | ReadStatus;
   customTag: string;
@@ -39,6 +40,7 @@ export const INITIAL_FILTERS: BookmarkFilters = {
   sort: "bookmarked",
   starred: false,
   hasNote: false,
+  hasAiSummary: false,
   hasLearning: false,
   readStatus: "",
   customTag: "",
@@ -81,6 +83,7 @@ export function useBookmarks() {
     topics,
     starred,
     hasNote,
+    hasAiSummary,
     hasLearning,
     readStatus,
     customTag,
@@ -110,6 +113,7 @@ export function useBookmarks() {
     if (topics.length > 0) params.set("topics", topics.join(","));
     if (starred) params.set("starred", "1");
     if (hasNote) params.set("hasNote", "1");
+    if (hasAiSummary) params.set("hasAiSummary", "1");
     if (hasLearning) params.set("hasLearning", "1");
     if (readStatus) params.set("readStatus", readStatus);
     if (customTag) params.set("customTag", customTag);
@@ -156,6 +160,7 @@ export function useBookmarks() {
     topics,
     starred,
     hasNote,
+    hasAiSummary,
     hasLearning,
     readStatus,
     customTag,
@@ -213,6 +218,7 @@ export function useBookmarks() {
       filters.topics.length > 0 ||
       filters.starred ||
       filters.hasNote ||
+      filters.hasAiSummary ||
       filters.hasLearning ||
       filters.readStatus ||
       filters.customTag ||

@@ -3,10 +3,13 @@ import cors from "cors";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { loadLocalEnv } from "./lib/env-loader";
+loadLocalEnv();
 import { loadBookmarks } from "./lib/loader";
 import { isLearningEnabled, isLearningUiEnabled } from "./lib/knowledge-store";
 import bookmarksRouter from "./routes/bookmarks";
 import knowledgeRouter from "./routes/knowledge";
+import aiSummaryRouter from "./routes/ai-summary";
 import learningRouter from "./routes/learning";
 import statsRouter from "./routes/stats";
 import previewRouter from "./routes/preview";
@@ -57,6 +60,7 @@ app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
 
 app.use("/api/bookmarks", bookmarksRouter);
 app.use("/api/knowledge", knowledgeRouter);
+app.use("/api/ai-summary", aiSummaryRouter);
 if (isLearningEnabled() && isLearningUiEnabled()) {
   app.use("/api/learning", learningRouter);
 }

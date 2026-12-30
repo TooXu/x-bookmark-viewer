@@ -42,6 +42,17 @@ export interface BookmarkCollectionRef {
   name: string;
 }
 
+export interface BookmarkAiSummary {
+  oneLiner: string;
+  keyPoints: string[];
+  keywords: string[];
+  valueNote?: string;
+  model: string;
+  imageCount: number;
+  inputSources: string[];
+  updatedAt: string;
+}
+
 export interface ArchivedWebpageMeta {
   url: string;
   title: string;
@@ -81,6 +92,7 @@ export type MatchField =
   | "webpage"
   | "preview"
   | "ocr"
+  | "aiSummary"
   | "note"
   | "customTag"
   | "author"
@@ -125,6 +137,7 @@ export interface BookmarkSummary {
   hasArchivedWebpage?: boolean;
   note?: string;
   summary?: string;
+  aiSummary?: BookmarkAiSummary;
   starred?: boolean;
   readStatus?: ReadStatus;
   customTags?: string[];

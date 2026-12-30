@@ -4,7 +4,9 @@ import path from "path";
 import { EmbeddingProvider, searchSemanticRankings } from "../server/lib/embeddings.js";
 import { getEnrichmentVersionKey, loadEnrichmentIndex, urlHash } from "../server/lib/enrichment.js";
 import {
+  BookmarkAiSummaryRecord,
   FeedbackAdjustment,
+  getAiSummaryStats,
   getEmbeddingStats,
   getReadVersion,
   getWebpageArchiveStats,
@@ -80,6 +82,7 @@ export interface KnowledgeDoc {
   ocrText: string;
   note: string;
   summary: string;
+  aiSummary: BookmarkAiSummaryRecord | null;
   starred: boolean;
   readStatus: ReadStatus;
   customTags: string[];
@@ -116,6 +119,7 @@ export interface KnowledgeDoc {
   topicsLower: string[];
   customTagsLower: string[];
   noteLower: string;
+  aiSummaryLower: string;
   articleTitleLower: string;
   articleContentLower: string;
   webpageTitleLower: string;
@@ -125,6 +129,7 @@ export interface KnowledgeDoc {
   // Precomputed BM25 field term frequencies and lengths
   fieldTf: {
     personal: Map<string, number>;
+    aiSummary: Map<string, number>;
     articleTitle: Map<string, number>;
     text: Map<string, number>;
     quoted: Map<string, number>;
@@ -135,6 +140,7 @@ export interface KnowledgeDoc {
   };
   fieldLen: {
     personal: number;
+    aiSummary: number;
     articleTitle: number;
     text: number;
     quoted: number;
@@ -153,6 +159,7 @@ interface KnowledgeIndex {
   df: Map<string, number>;
   avgLen: {
     personal: number;
+    aiSummary: number;
     articleTitle: number;
     text: number;
     quoted: number;
@@ -326,6 +333,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       df: new Map(),
       avgLen: {
         personal: 1,
+        aiSummary: 1,
         articleTitle: 1,
         text: 1,
         quoted: 1,
@@ -362,6 +370,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       df: new Map(),
       avgLen: {
         personal: 1,
+        aiSummary: 1,
         articleTitle: 1,
         text: 1,
         quoted: 1,
@@ -487,6 +496,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     const topics = classifyTopics(topicCorpus);
 
     const ann = overlay.annotations.get(id);
+    const aiSummary = overlay.aiSummaries.get(id) || null;
     const note = ann?.noteMd || "";
     const summary = ann?.summary || "";
     const starred = Boolean(ann?.starred);
@@ -494,8 +504,14 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     const customTags = overlay.tagsByTweet.get(id) || [];
     const collections = overlay.collectionsByTweet.get(id) || [];
     const personalCorpus = [summary, note, customTags.join(" ")].filter(Boolean).join(" ");
+    const aiSummaryCorpus = aiSummary
+      ? [aiSummary.oneLiner, ...aiSummary.keyPoints, ...aiSummary.keywords, aiSummary.valueNote]
+          .filter(Boolean)
+          .join(" ")
+      : "";
 
     const tfPersonal = buildTfMap(personalCorpus);
+    const tfAiSummary = buildTfMap(aiSummaryCorpus);
     const tfArticleTitle = buildTfMap(articleTitle);
     const tfText = buildTfMap(text);
     const tfQuoted = buildTfMap(quotedText);
@@ -519,6 +535,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       ocrText,
       note,
       summary,
+      aiSummary,
       starred,
       readStatus,
       customTags,
@@ -551,6 +568,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       topicsLower: topics.map((t) => t.toLowerCase()),
       customTagsLower: customTags.map((t) => t.toLowerCase()),
       noteLower: [summary, note].filter(Boolean).join(" ").toLowerCase(),
+      aiSummaryLower: aiSummaryCorpus.toLowerCase(),
       articleTitleLower: articleTitle.toLowerCase(),
       articleContentLower: articleContent.toLowerCase(),
       webpageTitleLower: webpageTitle.toLowerCase(),
@@ -559,6 +577,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       ocrTextLower: ocrText.toLowerCase(),
       fieldTf: {
         personal: tfPersonal.tf,
+        aiSummary: tfAiSummary.tf,
         articleTitle: tfArticleTitle.tf,
         text: tfText.tf,
         quoted: tfQuoted.tf,
@@ -569,6 +588,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
       },
       fieldLen: {
         personal: tfPersonal.len,
+        aiSummary: tfAiSummary.len,
         articleTitle: tfArticleTitle.len,
         text: tfText.len,
         quoted: tfQuoted.len,
@@ -592,6 +612,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
   const df = new Map<string, number>();
   const sumLen = {
     personal: 0,
+    aiSummary: 0,
     articleTitle: 0,
     text: 0,
     quoted: 0,
@@ -604,6 +625,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
   for (const d of docs) {
     byId.set(d.id, d);
     sumLen.personal += d.fieldLen.personal;
+    sumLen.aiSummary += d.fieldLen.aiSummary;
     sumLen.articleTitle += d.fieldLen.articleTitle;
     sumLen.text += d.fieldLen.text;
     sumLen.quoted += d.fieldLen.quoted;
@@ -630,6 +652,7 @@ export function getKnowledgeIndex(): KnowledgeIndex {
     df,
     avgLen: {
       personal: Math.max(1, sumLen.personal / n),
+      aiSummary: Math.max(1, sumLen.aiSummary / n),
       articleTitle: Math.max(1, sumLen.articleTitle / n),
       text: Math.max(1, sumLen.text / n),
       quoted: Math.max(1, sumLen.quoted / n),
@@ -788,6 +811,8 @@ export interface SearchHitItem {
   hasArticleContent: boolean;
   hasWebpageContent: boolean;
   hasQuotedTweet: boolean;
+  hasAiSummary?: boolean;
+  aiSummaryOneLiner?: string;
   articleTitle?: string;
   webpageTitle?: string;
   score: number;
@@ -896,6 +921,12 @@ function runLexicalSearchInternal(params: SearchParams): {
       matchedFields.add("article_title");
     }
 
+    const tfAiSummary = doc.fieldTf.aiSummary.get(term) || 0;
+    if (tfAiSummary > 0) {
+      termScore += 3.2 * bm25Field(tfAiSummary, doc.fieldLen.aiSummary, index.avgLen.aiSummary, idf);
+      matchedFields.add("ai_summary");
+    }
+
     const tfText = doc.fieldTf.text.get(term) || 0;
     if (tfText > 0) {
       termScore += 3.0 * bm25Field(tfText, doc.fieldLen.text, index.avgLen.text, idf);
@@ -939,6 +970,9 @@ function runLexicalSearchInternal(params: SearchParams): {
       } else if (doc.articleTitleLower.includes(term)) {
         termScore += 3.0 * idf;
         matchedFields.add("article_title");
+      } else if (doc.aiSummaryLower.includes(term)) {
+        termScore += 2.4 * idf;
+        matchedFields.add("ai_summary");
       } else if (doc.textLower.includes(term)) {
         termScore += 2.2 * idf;
         matchedFields.add("text");
@@ -1024,6 +1058,7 @@ function runLexicalSearchInternal(params: SearchParams): {
       if (
         doc.textLower.includes(ex) ||
         doc.noteLower.includes(ex) ||
+        doc.aiSummaryLower.includes(ex) ||
         doc.customTagsLower.some((ct) => ct.includes(ex)) ||
         doc.quotedLower.includes(ex) ||
         doc.articleTitleLower.includes(ex) ||
@@ -1044,6 +1079,7 @@ function runLexicalSearchInternal(params: SearchParams): {
       const hasPh =
         doc.textLower.includes(ph) ||
         doc.noteLower.includes(ph) ||
+        doc.aiSummaryLower.includes(ph) ||
         doc.customTagsLower.some((ct) => ct.includes(ph)) ||
         doc.quotedLower.includes(ph) ||
         doc.articleTitleLower.includes(ph) ||
@@ -1107,6 +1143,8 @@ function runLexicalSearchInternal(params: SearchParams): {
     for (const ph of pq.phrases) {
       if (doc.articleTitleLower.includes(ph) || doc.textLower.includes(ph)) {
         score += 4.0;
+      } else if (doc.aiSummaryLower.includes(ph)) {
+        score += 3.0;
       } else if (doc.articleContentLower.includes(ph) || doc.webpageContentLower.includes(ph)) {
         score += 2.0;
       }
@@ -1190,6 +1228,9 @@ function formatSearchResultsPage(
         hasArticleContent: Boolean(doc.articleContent),
         hasWebpageContent: Boolean(doc.webpageContent),
         hasQuotedTweet: Boolean(doc.quotedTweet?.text),
+        ...(doc.aiSummary
+          ? { hasAiSummary: true, aiSummaryOneLiner: doc.aiSummary.oneLiner }
+          : {}),
         ...(doc.articleTitle ? { articleTitle: doc.articleTitle } : {}),
         ...(doc.webpageTitle ? { webpageTitle: doc.webpageTitle } : {}),
         score,
@@ -1508,6 +1549,16 @@ export interface BookmarkDetailItem {
   webpageTruncated?: boolean;
   note?: string;
   summary?: string;
+  aiSummary?: {
+    oneLiner: string;
+    keyPoints: string[];
+    keywords: string[];
+    valueNote?: string;
+    model: string;
+    imageCount: number;
+    inputSources: string[];
+    updatedAt: string;
+  };
   starred?: boolean;
   readStatus?: ReadStatus;
   customTags?: string[];
@@ -1608,6 +1659,20 @@ export function getBookmarkDetails(
         : {}),
       ...(doc.note ? { note: doc.note } : {}),
       ...(doc.summary ? { summary: doc.summary } : {}),
+      ...(doc.aiSummary
+        ? {
+            aiSummary: {
+              oneLiner: doc.aiSummary.oneLiner,
+              keyPoints: doc.aiSummary.keyPoints,
+              keywords: doc.aiSummary.keywords,
+              ...(doc.aiSummary.valueNote ? { valueNote: doc.aiSummary.valueNote } : {}),
+              model: doc.aiSummary.model,
+              imageCount: doc.aiSummary.imageCount,
+              inputSources: doc.aiSummary.inputSources,
+              updatedAt: doc.aiSummary.updatedAt,
+            },
+          }
+        : {}),
       ...(doc.starred ? { starred: true } : {}),
       ...(doc.readStatus !== "unread" ? { readStatus: doc.readStatus } : {}),
       ...(doc.customTags.length > 0 ? { customTags: doc.customTags } : {}),
@@ -1634,6 +1699,7 @@ export function getKnowledgeOverview() {
   let webpagesCached = 0;
   let externalLinksTotal = 0;
   let quotedCount = 0;
+  let aiSummariesTotal = 0;
   const archivedUniqueUrls = new Set<string>();
 
   for (const doc of index.docs) {
@@ -1645,6 +1711,7 @@ export function getKnowledgeOverview() {
       for (const wp of doc.webpages) archivedUniqueUrls.add(wp.url);
     }
     if (doc.quotedTweet?.text) quotedCount++;
+    if (doc.aiSummary) aiSummariesTotal++;
 
     for (const t of doc.topics) {
       topicCounts.set(t, (topicCounts.get(t) || 0) + 1);
@@ -1681,6 +1748,7 @@ export function getKnowledgeOverview() {
 
   const embeddings = getEmbeddingStats();
   const webpageArchiveStats = getWebpageArchiveStats();
+  const aiSummaryStats = getAiSummaryStats();
   const webpagesArchivedUrls = Math.max(archivedUniqueUrls.size, webpageArchiveStats.ok);
 
   return {
@@ -1692,6 +1760,8 @@ export function getKnowledgeOverview() {
     webpagesArchivedUrls,
     webpageArchiveStats,
     quotedTweetsIndexed: quotedCount,
+    aiSummariesTotal,
+    aiSummaryStats,
     embeddings,
     dateRange: {
       newestBookmarkedDate: newest?.bookmarkedDate || null,

@@ -23,6 +23,7 @@ export interface SearchableRecord {
   topicsLower: string[];
   customTagsLower: string[];
   noteLower: string;
+  aiSummaryLower: string;
   articleTitleLower: string;
   articleContentLower: string;
   webpageLower: string;
@@ -152,6 +153,7 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
       rec.textLower.includes(ex) ||
       rec.quotedLower.includes(ex) ||
       rec.noteLower.includes(ex) ||
+      rec.aiSummaryLower.includes(ex) ||
       rec.customTagsLower.some((ct) => ct.includes(ex)) ||
       rec.articleTitleLower.includes(ex) ||
       rec.articleContentLower.includes(ex) ||
@@ -178,6 +180,12 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
       hit = true;
       explainedFields.add("customTag");
       score += 9;
+    }
+
+    if (rec.aiSummaryLower.includes(term)) {
+      hit = true;
+      explainedFields.add("aiSummary");
+      score += 7;
     }
 
     const hitText = rec.textLower.includes(term);
@@ -238,6 +246,8 @@ export function matchRecord(rec: SearchableRecord, pq: ParsedQuery): MatchResult
     const phrase = pq.positiveTerms.join(" ");
     if (rec.noteLower.includes(phrase)) {
       score += 7;
+    } else if (rec.aiSummaryLower.includes(phrase)) {
+      score += 6;
     } else if (rec.textLower.includes(phrase) || rec.articleTitleLower.includes(phrase)) {
       score += 5;
     }

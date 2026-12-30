@@ -4,7 +4,7 @@ import os from "os";
 import path from "path";
 import { DatabaseSync } from "node:sqlite";
 
-const LATEST_SCHEMA_VERSION = 4;
+const LATEST_SCHEMA_VERSION = 5;
 const DEFAULT_RETENTION_DAYS = 30;
 const ID_RE = /^[A-Za-z0-9_-]{1,96}$/;
 const PROJECT_SCOPE_RE = /^project:[A-Za-z0-9_-]{1,80}$/;
@@ -717,6 +717,43 @@ function runMigrations(db: DatabaseSync): void {
       db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
         4,
         "004_phase2_annotations_collections",
+        nowIso()
+      );
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+  }
+
+  if (currentVersion < 5) {
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS bookmark_ai_summaries (
+          tweet_id TEXT PRIMARY KEY,
+          one_liner TEXT NOT NULL,
+          key_points_json TEXT NOT NULL DEFAULT '[]',
+          keywords_json TEXT NOT NULL DEFAULT '[]',
+          value_note TEXT NOT NULL DEFAULT '',
+          model TEXT NOT NULL,
+          source_hash TEXT NOT NULL,
+          image_count INTEGER NOT NULL DEFAULT 0,
+          input_sources_json TEXT NOT NULL DEFAULT '[]',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          deleted_at TEXT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_ai_summaries_updated
+          ON bookmark_ai_summaries (updated_at DESC);
+      `);
+      db.prepare("INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)").run(
+        5,
+        "005_bookmark_ai_summaries",
         nowIso()
       );
       db.exec("COMMIT");
@@ -3539,9 +3576,24 @@ export interface CollectionRecord {
   updatedAt: string;
 }
 
+export interface BookmarkAiSummaryRecord {
+  tweetId: string;
+  oneLiner: string;
+  keyPoints: string[];
+  keywords: string[];
+  valueNote: string;
+  model: string;
+  sourceHash: string;
+  imageCount: number;
+  inputSources: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface BookmarkKnowledgeOverlay {
   readVersion: number;
   annotations: Map<string, BookmarkAnnotationRecord>;
+  aiSummaries: Map<string, BookmarkAiSummaryRecord>;
   tagsByTweet: Map<string, string[]>;
   collections: CollectionRecord[];
   collectionsByTweet: Map<string, { id: string; name: string }[]>;
@@ -3551,6 +3603,7 @@ export function loadBookmarkKnowledgeOverlay(): BookmarkKnowledgeOverlay {
   const empty: BookmarkKnowledgeOverlay = {
     readVersion: 0,
     annotations: new Map(),
+    aiSummaries: new Map(),
     tagsByTweet: new Map(),
     collections: [],
     collectionsByTweet: new Map(),
@@ -3563,6 +3616,7 @@ export function loadBookmarkKnowledgeOverlay(): BookmarkKnowledgeOverlay {
     const readVersion = Number.parseInt(rvRow?.value || "1", 10) || 1;
 
     const annotations = new Map<string, BookmarkAnnotationRecord>();
+    const aiSummaries = new Map<string, BookmarkAiSummaryRecord>();
     const tagsByTweet = new Map<string, string[]>();
     const collections: CollectionRecord[] = [];
     const collectionsByTweet = new Map<string, { id: string; name: string }[]>();
@@ -3574,7 +3628,7 @@ export function loadBookmarkKnowledgeOverlay(): BookmarkKnowledgeOverlay {
         .get()
     );
     if (!hasAnnotationsTable) {
-      return { readVersion, annotations, tagsByTweet, collections, collectionsByTweet };
+      return { readVersion, annotations, aiSummaries, tagsByTweet, collections, collectionsByTweet };
     }
 
     const annRows = db
@@ -3677,7 +3731,52 @@ export function loadBookmarkKnowledgeOverlay(): BookmarkKnowledgeOverlay {
       else collectionsByTweet.set(it.tweet_id, [ref]);
     }
 
-    return { readVersion, annotations, tagsByTweet, collections, collectionsByTweet };
+    const hasAiSummariesTable = Boolean(
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bookmark_ai_summaries'")
+        .get()
+    );
+    if (hasAiSummariesTable) {
+      const sumRows = db
+        .prepare(
+          `SELECT tweet_id, one_liner, key_points_json, keywords_json, value_note,
+                  model, source_hash, image_count, input_sources_json, created_at, updated_at
+           FROM bookmark_ai_summaries
+           WHERE deleted_at IS NULL`
+        )
+        .all() as {
+        tweet_id: string;
+        one_liner: string;
+        key_points_json: string;
+        keywords_json: string;
+        value_note: string;
+        model: string;
+        source_hash: string;
+        image_count: number;
+        input_sources_json: string;
+        created_at: string;
+        updated_at: string;
+      }[];
+
+      for (const s of sumRows) {
+        if (!s.one_liner) continue;
+        aiSummaries.set(s.tweet_id, {
+          tweetId: s.tweet_id,
+          oneLiner: s.one_liner,
+          keyPoints: safeParseStringArray(s.key_points_json),
+          keywords: safeParseStringArray(s.keywords_json),
+          valueNote: s.value_note || "",
+          model: s.model || "",
+          sourceHash: s.source_hash || "",
+          imageCount: Number(s.image_count || 0),
+          inputSources: safeParseStringArray(s.input_sources_json),
+          createdAt: s.created_at,
+          updatedAt: s.updated_at,
+        });
+      }
+    }
+
+    return { readVersion, annotations, aiSummaries, tagsByTweet, collections, collectionsByTweet };
   });
 }
 
@@ -4404,6 +4503,234 @@ export function getLearningDashboard(scopeArg = "global"): LearningDashboardData
       entries,
       aliases,
       feedback,
+    };
+  });
+}
+
+// === Spec 003: Bookmark AI Summaries Storage ===
+
+function safeParseStringArray(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((v) => String(v ?? "").trim()).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export function getBookmarkAiSummary(tweetId: string): BookmarkAiSummaryRecord | null {
+  const cleanId = tweetId.trim();
+  if (!cleanId) return null;
+  return withExistingKnowledgeDbReadOnly(null, (db) => {
+    const hasTable = Boolean(
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bookmark_ai_summaries'")
+        .get()
+    );
+    if (!hasTable) return null;
+    const row = db
+      .prepare(
+        `SELECT tweet_id, one_liner, key_points_json, keywords_json, value_note,
+                model, source_hash, image_count, input_sources_json, created_at, updated_at
+         FROM bookmark_ai_summaries
+         WHERE tweet_id = ? AND deleted_at IS NULL`
+      )
+      .get(cleanId) as
+      | {
+          tweet_id: string;
+          one_liner: string;
+          key_points_json: string;
+          keywords_json: string;
+          value_note: string;
+          model: string;
+          source_hash: string;
+          image_count: number;
+          input_sources_json: string;
+          created_at: string;
+          updated_at: string;
+        }
+      | undefined;
+    if (!row || !row.one_liner) return null;
+    return {
+      tweetId: row.tweet_id,
+      oneLiner: row.one_liner,
+      keyPoints: safeParseStringArray(row.key_points_json),
+      keywords: safeParseStringArray(row.keywords_json),
+      valueNote: row.value_note || "",
+      model: row.model || "",
+      sourceHash: row.source_hash || "",
+      imageCount: Number(row.image_count || 0),
+      inputSources: safeParseStringArray(row.input_sources_json),
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  });
+}
+
+export function upsertBookmarkAiSummary(input: {
+  tweetId: string;
+  oneLiner: string;
+  keyPoints: string[];
+  keywords: string[];
+  valueNote?: string;
+  model: string;
+  sourceHash: string;
+  imageCount: number;
+  inputSources: string[];
+}): BookmarkAiSummaryRecord {
+  const cleanId = input.tweetId.trim();
+  const oneLiner = input.oneLiner.trim();
+  if (!cleanId) {
+    throw new StoreError("INVALID_INPUT", "tweetId 不能为空");
+  }
+  if (!oneLiner) {
+    throw new StoreError("INVALID_INPUT", "oneLiner 不能为空");
+  }
+  const keyPoints = input.keyPoints.map((s) => s.trim()).filter(Boolean).slice(0, 8);
+  const keywords = Array.from(new Set(input.keywords.map((s) => s.trim()).filter(Boolean))).slice(0, 10);
+  const valueNote = (input.valueNote || "").trim();
+  const inputSources = Array.from(new Set(input.inputSources.map((s) => s.trim()).filter(Boolean)));
+  const imageCount = Math.max(0, Math.floor(Number(input.imageCount) || 0));
+  const now = nowIso();
+
+  const db = openKnowledgeDb();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const prev = db
+      .prepare("SELECT created_at FROM bookmark_ai_summaries WHERE tweet_id = ?")
+      .get(cleanId) as { created_at: string } | undefined;
+    const createdAt = prev?.created_at || now;
+
+    db.prepare(
+      `INSERT INTO bookmark_ai_summaries
+       (tweet_id, one_liner, key_points_json, keywords_json, value_note, model, source_hash, image_count, input_sources_json, created_at, updated_at, deleted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+       ON CONFLICT(tweet_id) DO UPDATE SET
+         one_liner = excluded.one_liner,
+         key_points_json = excluded.key_points_json,
+         keywords_json = excluded.keywords_json,
+         value_note = excluded.value_note,
+         model = excluded.model,
+         source_hash = excluded.source_hash,
+         image_count = excluded.image_count,
+         input_sources_json = excluded.input_sources_json,
+         updated_at = excluded.updated_at,
+         deleted_at = NULL`
+    ).run(
+      cleanId,
+      oneLiner,
+      JSON.stringify(keyPoints),
+      JSON.stringify(keywords),
+      valueNote,
+      input.model.trim(),
+      input.sourceHash.trim(),
+      imageCount,
+      JSON.stringify(inputSources),
+      createdAt,
+      now
+    );
+
+    bumpReadVersion(db);
+    db.exec("COMMIT");
+
+    return {
+      tweetId: cleanId,
+      oneLiner,
+      keyPoints,
+      keywords,
+      valueNote,
+      model: input.model.trim(),
+      sourceHash: input.sourceHash.trim(),
+      imageCount,
+      inputSources,
+      createdAt,
+      updatedAt: now,
+    };
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export function deleteBookmarkAiSummary(tweetId: string): { deleted: boolean } {
+  const cleanId = tweetId.trim();
+  if (!cleanId) return { deleted: false };
+  const db = openKnowledgeDb();
+  const now = nowIso();
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const res = db
+      .prepare(
+        `UPDATE bookmark_ai_summaries
+         SET deleted_at = ?, updated_at = ?
+         WHERE tweet_id = ? AND deleted_at IS NULL`
+      )
+      .run(now, now, cleanId);
+    const deleted = Number(res.changes || 0) > 0;
+    if (deleted) {
+      bumpReadVersion(db);
+    }
+    db.exec("COMMIT");
+    return { deleted };
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+export function getAiSummaryStats(): {
+  totalSummarized: number;
+  byModel: Record<string, number>;
+  withImages: number;
+  lastUpdatedAt: string | null;
+} {
+  const empty = { totalSummarized: 0, byModel: {}, withImages: 0, lastUpdatedAt: null };
+  return withExistingKnowledgeDbReadOnly(empty, (db) => {
+    const hasTable = Boolean(
+      db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bookmark_ai_summaries'")
+        .get()
+    );
+    if (!hasTable) return empty;
+    const agg = db
+      .prepare(
+        `SELECT COUNT(*) AS total,
+                SUM(CASE WHEN image_count > 0 THEN 1 ELSE 0 END) AS with_images,
+                MAX(updated_at) AS last_updated
+         FROM bookmark_ai_summaries
+         WHERE deleted_at IS NULL`
+      )
+      .get() as { total: number; with_images: number | null; last_updated: string | null } | undefined;
+
+    const modelRows = db
+      .prepare(
+        `SELECT model, COUNT(*) AS c
+         FROM bookmark_ai_summaries
+         WHERE deleted_at IS NULL
+         GROUP BY model
+         ORDER BY c DESC`
+      )
+      .all() as { model: string; c: number }[];
+
+    const byModel: Record<string, number> = {};
+    for (const r of modelRows) {
+      byModel[r.model || "unknown"] = Number(r.c || 0);
+    }
+    return {
+      totalSummarized: Number(agg?.total || 0),
+      byModel,
+      withImages: Number(agg?.with_images || 0),
+      lastUpdatedAt: agg?.last_updated || null,
     };
   });
 }

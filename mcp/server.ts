@@ -189,7 +189,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
     "xbookmarks_search",
     {
       title: "Search X Bookmarks Knowledge Base",
-      description: `在用户的 X 书签知识库中执行中英文 BM25 相关性检索（覆盖推文正文、引用推文、X 长文全文、外链预览与 OCR 文字）。${
+      description: `在用户的 X 书签知识库中执行中英文 BM25 相关性检索（覆盖推文正文、引用推文、X 长文全文、外链预览、AI 多模态总结与 OCR 文字）。${
         learningMode
           ? "\n\n【学习模式已启用】默认同时联合召回个人已确认决策与避坑提醒（传 include_memory:false 仅查原始书签），并自动写入轻量轨迹（传 record:false 跳过留痕）。常规查询只需传 query 即可。"
           : ""
@@ -493,6 +493,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
         for (const item of res.items) {
           const titleTag = item.articleTitle ? ` | 长文:《${item.articleTitle}》` : "";
           const badges: string[] = [];
+          if (item.hasAiSummary) badges.push("含AI总结");
           if (item.hasArticleContent) badges.push("含长文全文");
           if (item.hasWebpageContent) badges.push("含外链正文");
           if (item.hasQuotedTweet) badges.push("含引用推文");
@@ -508,6 +509,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
             );
           }
           lines.push(`- 链接: ${item.url}`);
+          if (item.aiSummaryOneLiner) lines.push(`- AI 总结: ${item.aiSummaryOneLiner}`);
           if (item.snippet) lines.push(`- 推文摘要: ${item.snippet}`);
           if (item.articleSnippet) lines.push(`- 长文命中片段: ${item.articleSnippet}`);
           if (item.webpageSnippet) lines.push(`- 外链正文片段: ${item.webpageSnippet}`);
@@ -647,6 +649,25 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
           lines.push("");
           lines.push("### 个人笔记");
           lines.push(bm.note);
+        }
+        if (bm.aiSummary) {
+          lines.push("");
+          lines.push(
+            `### AI 多模态总结 (${bm.aiSummary.model}${bm.aiSummary.inputSources.length ? ` · 来源: ${bm.aiSummary.inputSources.join(", ")}` : ""})`
+          );
+          lines.push(`- **一句话结论**: ${bm.aiSummary.oneLiner}`);
+          if (bm.aiSummary.keyPoints.length > 0) {
+            lines.push("- **核心要点**:");
+            for (const kp of bm.aiSummary.keyPoints) {
+              lines.push(`  - ${kp}`);
+            }
+          }
+          if (bm.aiSummary.keywords.length > 0) {
+            lines.push(`- **关键词**: ${bm.aiSummary.keywords.join(" · ")}`);
+          }
+          if (bm.aiSummary.valueNote) {
+            lines.push(`- **收藏价值 / 行动建议**: ${bm.aiSummary.valueNote}`);
+          }
         }
         lines.push("");
         lines.push("### 推文正文");
@@ -844,6 +865,7 @@ export function createXBookmarksMcpServer(options: CreateMcpServerOptions = {}):
         `- **X 长文全文缓存**: ${overview.articlesCached} / ${overview.articlesTotal} 篇`,
         `- **外链正文归档**: 覆盖 ${overview.webpagesCached} / ${overview.externalLinksTotal} 条含外链书签（已归档独立外链 ${overview.webpagesArchivedUrls} 篇）`,
         `- **已索引引用推文**: ${overview.quotedTweetsIndexed} 条`,
+        `- **AI 多模态总结**: ${overview.aiSummariesTotal} / ${overview.totalBookmarks} 条`,
         `- **语义向量索引**: ${overview.embeddings.totalVectors} 向量块${overview.embeddings.models.length ? ` (${overview.embeddings.models.map((m) => `${m.model}:${m.count}`).join(", ")})` : "（当前纯 BM25 模式）"}`,
         `- **数据更新时间**: ${overview.localUpdatedAt || "未知"}`,
       ];

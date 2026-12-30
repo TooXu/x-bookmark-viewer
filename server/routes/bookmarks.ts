@@ -33,6 +33,7 @@ router.get("/facets", (_req: Request, res: Response) => {
   const knowledgeCounts = {
     starred: 0,
     withNote: 0,
+    withAiSummary: 0,
     unread: 0,
     reading: 0,
     read: 0,
@@ -51,6 +52,7 @@ router.get("/facets", (_req: Request, res: Response) => {
 
     if (b.starred) knowledgeCounts.starred++;
     if (b.note?.trim()) knowledgeCounts.withNote++;
+    if (b.aiSummary?.oneLiner) knowledgeCounts.withAiSummary++;
     if (b.hasArchivedWebpage) knowledgeCounts.withArchivedWebpage++;
     if (learningUiEnabled && (b.learningCount || 0) > 0) knowledgeCounts.withLearning++;
 
@@ -131,6 +133,7 @@ router.get("/", (req: Request, res: Response) => {
   const collectionId = ((req.query.collection as string) || "").trim();
   const starredOnly = req.query.starred === "1" || req.query.starred === "true";
   const hasNoteOnly = req.query.hasNote === "1" || req.query.hasNote === "true";
+  const hasAiSummaryOnly = req.query.hasAiSummary === "1" || req.query.hasAiSummary === "true";
   const hasLearningOnly =
     learningUiEnabled && (req.query.hasLearning === "1" || req.query.hasLearning === "true");
   const rawReadStatus = ((req.query.readStatus as string) || "").trim() as ReadStatus;
@@ -162,6 +165,7 @@ router.get("/", (req: Request, res: Response) => {
     if (tweetIdFilter && b.id !== tweetIdFilter) continue;
     if (starredOnly && !b.starred) continue;
     if (hasNoteOnly && !b.note?.trim()) continue;
+    if (hasAiSummaryOnly && !b.aiSummary?.oneLiner) continue;
     if (hasLearningOnly && !(b.learningCount && b.learningCount > 0)) continue;
     if (readStatusFilter && (b.readStatus || "unread") !== readStatusFilter) continue;
     if (customTag && !rec.customTagsLower.includes(customTag)) continue;

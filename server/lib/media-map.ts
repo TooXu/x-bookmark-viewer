@@ -2,8 +2,19 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 
-export const MEDIA_DIR = path.join(os.homedir(), ".fieldtheory/bookmarks/media");
-const MANIFEST_PATH = path.join(os.homedir(), ".fieldtheory/bookmarks/media-manifest.json");
+function getDataDir(): string {
+  return process.env.X_DATA_DIR || path.join(os.homedir(), ".fieldtheory/bookmarks");
+}
+
+export function getMediaDir(): string {
+  return path.join(getDataDir(), "media");
+}
+
+function getManifestPath(): string {
+  return path.join(getDataDir(), "media-manifest.json");
+}
+
+export const MEDIA_DIR = getMediaDir();
 
 interface ManifestEntry {
   bookmarkId?: string;
@@ -14,6 +25,7 @@ interface ManifestEntry {
 }
 
 interface MediaLookup {
+  manifestPath: string;
   mtimeMs: number;
   byExactUrl: Map<string, string>;
   byNormalizedAvatarUrl: Map<string, string>;
@@ -29,15 +41,21 @@ function normalizeAvatarUrl(url: string): string {
 
 export function getMediaManifestMtime(): number {
   try {
-    return fs.statSync(MANIFEST_PATH).mtimeMs;
+    return fs.statSync(getManifestPath()).mtimeMs;
   } catch {
     return 0;
   }
 }
 
 export function loadMediaLookup(): MediaLookup {
+  const manifestPath = getManifestPath();
+  const mediaDir = getMediaDir();
   const mtimeMs = getMediaManifestMtime();
-  if (cachedLookup && cachedLookup.mtimeMs === mtimeMs) {
+  if (
+    cachedLookup &&
+    cachedLookup.manifestPath === manifestPath &&
+    cachedLookup.mtimeMs === mtimeMs
+  ) {
     return cachedLookup;
   }
 
@@ -46,10 +64,10 @@ export function loadMediaLookup(): MediaLookup {
   const videosByBookmarkId = new Map<string, string[]>();
   let downloadedCount = 0;
 
-  if (mtimeMs > 0 && fs.existsSync(MEDIA_DIR)) {
+  if (mtimeMs > 0 && fs.existsSync(mediaDir)) {
     try {
-      const existingFiles = new Set(fs.readdirSync(MEDIA_DIR));
-      const raw = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf-8")) as {
+      const existingFiles = new Set(fs.readdirSync(mediaDir));
+      const raw = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as {
         entries?: ManifestEntry[];
       };
 
@@ -87,6 +105,7 @@ export function loadMediaLookup(): MediaLookup {
   }
 
   cachedLookup = {
+    manifestPath,
     mtimeMs,
     byExactUrl,
     byNormalizedAvatarUrl,

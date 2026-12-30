@@ -33,9 +33,12 @@ QUICK=0
 NO_MEDIA=0
 NO_ARTICLES=0
 NO_VERIFY=0
+NO_SUMMARY=0
 REFRESH_COOKIES=0
 DRY_RUN=0
 ARTICLE_LIMIT=10
+SUMMARY_LIMIT="${SUMMARY_LIMIT:-10}"
+AUTO_SUMMARY="${X_AUTO_SUMMARY:-0}"
 
 usage() {
   cat <<'EOF'
@@ -47,6 +50,8 @@ Options:
   --no-media           Skip downloading new media assets
   --no-articles        Skip pre-fetching uncached X Articles
   --article-limit N    Max uncached X Articles to fetch per run (default: 10)
+  --summary-limit N    Max uncached bookmarks to AI-summarize when X_AUTO_SUMMARY=1 (default: 10)
+  --no-summary         Skip optional AI summary step even if X_AUTO_SUMMARY=1
   --no-verify          Skip independent coverage verification
   --refresh-cookies    Force re-extract X cookies from Chrome before syncing
   --dry-run            Verify proxy, cookies, CLI, viewer, and VPS without syncing
@@ -61,6 +66,8 @@ while [[ $# -gt 0 ]]; do
     --no-media) NO_MEDIA=1; shift ;;
     --no-articles) NO_ARTICLES=1; shift ;;
     --article-limit) ARTICLE_LIMIT="${2:-10}"; shift 2 ;;
+    --summary-limit) SUMMARY_LIMIT="${2:-10}"; shift 2 ;;
+    --no-summary) NO_SUMMARY=1; shift ;;
     --no-verify) NO_VERIFY=1; shift ;;
     --refresh-cookies) REFRESH_COOKIES=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
@@ -376,6 +383,13 @@ if [[ "$NO_ARTICLES" -eq 0 && "$ARTICLE_LIMIT" -gt 0 && -f "$VIEWER_DIR/scripts/
   (cd "$VIEWER_DIR" && npm run --silent prefetch:articles -- --limit "$ARTICLE_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: article prefetch had errors (non-fatal)."
 else
   log "Step 5: X Article pre-fetch skipped."
+fi
+
+# Step 5b: Optional AI multimodal summary for newly synced bookmarks (opt-in via X_AUTO_SUMMARY=1)
+if [[ "$AUTO_SUMMARY" == "1" && "$NO_SUMMARY" -eq 0 && "$SUMMARY_LIMIT" -gt 0 && -f "$VIEWER_DIR/scripts/summarize-bookmarks.ts" ]]; then
+  log "Step 5b: Generating AI summaries for up to $SUMMARY_LIMIT uncached bookmarks..."
+  write_status "running" "正在生成新增书签 AI 总结…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
+  (cd "$VIEWER_DIR" && npm run --silent summarize:bookmarks -- --limit "$SUMMARY_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: summarize:bookmarks had errors (non-fatal)."
 fi
 
 AFTER_COUNT="$(wc -l < "$JSONL_FILE" | tr -d ' ')"

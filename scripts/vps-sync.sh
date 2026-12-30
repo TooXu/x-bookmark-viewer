@@ -27,17 +27,22 @@ VERIFY_SCRIPT="$VIEWER_DIR/scripts/verify_sync_coverage.py"
 
 MEDIA_LIMIT=120
 ARTICLE_LIMIT=15
+SUMMARY_LIMIT="${SUMMARY_LIMIT:-10}"
+AUTO_SUMMARY="${X_AUTO_SUMMARY:-0}"
 NO_MEDIA=0
 NO_ARTICLES=0
 NO_VERIFY=0
+NO_SUMMARY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --media-limit) MEDIA_LIMIT="${2:-120}"; shift 2 ;;
     --article-limit) ARTICLE_LIMIT="${2:-15}"; shift 2 ;;
+    --summary-limit) SUMMARY_LIMIT="${2:-10}"; shift 2 ;;
     --no-media) NO_MEDIA=1; shift ;;
     --no-articles) NO_ARTICLES=1; shift ;;
     --no-verify) NO_VERIFY=1; shift ;;
+    --no-summary) NO_SUMMARY=1; shift ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -238,6 +243,13 @@ if [[ "$WEBPAGE_LIMIT" -gt 0 ]]; then
   log "Step 5b: Archiving up to $WEBPAGE_LIMIT external webpages..."
   write_status "running" "正在归档外部网页正文…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
   (cd "$VIEWER_DIR" && npm run --silent prefetch:webpages -- --limit "$WEBPAGE_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: prefetch:webpages had errors (non-fatal)."
+fi
+
+# Step 5c: Optional AI multimodal summary for newly synced bookmarks (opt-in via X_AUTO_SUMMARY=1)
+if [[ "$AUTO_SUMMARY" == "1" && "$NO_SUMMARY" -eq 0 && "$SUMMARY_LIMIT" -gt 0 ]]; then
+  log "Step 5c: Generating AI summaries for up to $SUMMARY_LIMIT uncached bookmarks..."
+  write_status "running" "正在生成新增书签 AI 总结…" "$BEFORE_COUNT" "$MID_COUNT" "$REMOTE_ONLY" ""
+  (cd "$VIEWER_DIR" && npm run --silent summarize:bookmarks -- --limit "$SUMMARY_LIMIT") >>"$LOG_FILE" 2>&1 || log "WARNING: summarize:bookmarks had errors (non-fatal)."
 fi
 
 AFTER_COUNT="$(wc -l < "$JSONL_FILE" | tr -d ' ')"

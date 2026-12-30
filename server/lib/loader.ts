@@ -244,6 +244,7 @@ function ensureLoaded(): {
     const localVideos = getLocalVideoUrls(id);
 
     const ann = overlay.annotations.get(id);
+    const aiSum = overlay.aiSummaries.get(id);
     const customTags = overlay.tagsByTweet.get(id) || [];
     const collections = overlay.collectionsByTweet.get(id) || [];
     const learningCount = learningUiFlag ? backlinkCounts.get(id) || 0 : undefined;
@@ -281,6 +282,20 @@ function ensureLoaded(): {
       ...(archivedWebpages.length > 0 ? { archivedWebpages, hasArchivedWebpage: true } : {}),
       ...(ann?.noteMd ? { note: ann.noteMd } : {}),
       ...(ann?.summary ? { summary: ann.summary } : {}),
+      ...(aiSum
+        ? {
+            aiSummary: {
+              oneLiner: aiSum.oneLiner,
+              keyPoints: aiSum.keyPoints,
+              keywords: aiSum.keywords,
+              ...(aiSum.valueNote ? { valueNote: aiSum.valueNote } : {}),
+              model: aiSum.model,
+              imageCount: aiSum.imageCount,
+              inputSources: aiSum.inputSources,
+              updatedAt: aiSum.updatedAt,
+            },
+          }
+        : {}),
       ...(ann?.starred ? { starred: true } : {}),
       ...(ann?.readStatus && ann.readStatus !== "unread" ? { readStatus: ann.readStatus } : {}),
       ...(customTags.length > 0 ? { customTags } : {}),
@@ -289,6 +304,11 @@ function ensureLoaded(): {
     };
 
     const noteCorpus = [ann?.summary || "", ann?.noteMd || ""].filter(Boolean).join(" ");
+    const aiSummaryCorpus = aiSum
+      ? [aiSum.oneLiner, ...aiSum.keyPoints, ...aiSum.keywords, aiSum.valueNote]
+          .filter(Boolean)
+          .join(" ")
+      : "";
     const rec: SearchableRecord = {
       bm,
       textLower: text.toLowerCase(),
@@ -300,6 +320,7 @@ function ensureLoaded(): {
       topicsLower: topics.map((t) => t.toLowerCase()),
       customTagsLower: customTags.map((t) => t.toLowerCase()),
       noteLower: noteCorpus.toLowerCase(),
+      aiSummaryLower: aiSummaryCorpus.toLowerCase(),
       articleTitleLower: articleTitle.toLowerCase(),
       articleContentLower: articleContent.toLowerCase(),
       webpageLower: webpageText.toLowerCase(),

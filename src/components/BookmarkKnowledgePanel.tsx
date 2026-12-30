@@ -16,6 +16,11 @@ import {
   ChevronDown,
   ChevronUp,
   RotateCcw,
+  Sparkles,
+  RefreshCw,
+  Trash2,
+  Image as ImageIcon,
+  Film,
 } from "lucide-react";
 import type {
   BookmarkItem,
@@ -73,6 +78,10 @@ export function BookmarkKnowledgePanel({
   const [noteSavedMsg, setNoteSavedMsg] = useState<string | null>(null);
   const [noteError, setNoteError] = useState<string | null>(null);
 
+  // AI Multimodal Summary state
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiError, setAiError] = useState<string | null>(null);
+
   // Note revisions drawer
   const [revisionsOpen, setRevisionsOpen] = useState(false);
   const [revisionsLoading, setRevisionsLoading] = useState(false);
@@ -104,6 +113,55 @@ export function BookmarkKnowledgePanel({
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
 
   const noteDirty = noteDraft !== (bm.note || "") || summaryDraft !== (bm.summary || "");
+
+  const handleGenerateAiSummary = useCallback(
+    async (force = false) => {
+      if (aiBusy) return;
+      setAiBusy(true);
+      setAiError(null);
+      try {
+        const res = await fetch(`/api/ai-summary/bookmarks/${encodeURIComponent(bm.id)}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force }),
+        });
+        const data = await res.json();
+        if (!res.ok || !data.aiSummary) {
+          setAiError(data.message || "生成 AI 总结失败");
+          return;
+        }
+        onPatched(bm.id, { aiSummary: data.aiSummary });
+        onKnowledgeMutated();
+      } catch {
+        setAiError("网络错误，无法生成 AI 总结");
+      } finally {
+        setAiBusy(false);
+      }
+    },
+    [aiBusy, bm.id, onPatched, onKnowledgeMutated]
+  );
+
+  const handleDeleteAiSummary = useCallback(async () => {
+    if (aiBusy) return;
+    setAiBusy(true);
+    setAiError(null);
+    try {
+      const res = await fetch(`/api/ai-summary/bookmarks/${encodeURIComponent(bm.id)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setAiError(data.message || "清除 AI 总结失败");
+        return;
+      }
+      onPatched(bm.id, { aiSummary: undefined });
+      onKnowledgeMutated();
+    } catch {
+      setAiError("网络错误，清除失败");
+    } finally {
+      setAiBusy(false);
+    }
+  }, [aiBusy, bm.id, onPatched, onKnowledgeMutated]);
 
   const saveNoteAndSummary = useCallback(async () => {
     if (savingNote) return;
@@ -356,6 +414,145 @@ export function BookmarkKnowledgePanel({
       onClick={(e) => e.stopPropagation()}
       className="mt-3 pt-3 border-t border-slate-200/80 space-y-3"
     >
+      {/* 0. AI Multimodal Summary Card */}
+      <div className="rounded-xl border border-purple-200/80 bg-purple-50/40 p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-purple-950">
+              <Sparkles size={13} className="text-purple-600" />
+              AI 多模态总结
+            </span>
+            {bm.aiSummary && (
+              <>
+                <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-full bg-white border border-purple-200/80 text-purple-700">
+                  {bm.aiSummary.model}
+                </span>
+                {bm.aiSummary.inputSources.some((s) => s.startsWith("video(")) && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-white border border-purple-200/80 text-purple-700">
+                    <Film size={10} /> 已看视频
+                  </span>
+                )}
+                {bm.aiSummary.imageCount > 0 && (
+                  <span className="inline-flex items-center gap-0.5 text-[10px] px-1.5 py-0.5 rounded-full bg-white border border-purple-200/80 text-purple-700">
+                    <ImageIcon size={10} /> 已读 {bm.aiSummary.imageCount} 张图
+                  </span>
+                )}
+              </>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {bm.aiSummary ? (
+              <>
+                <button
+                  type="button"
+                  disabled={aiBusy}
+                  onClick={() => void handleGenerateAiSummary(true)}
+                  className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg bg-white border border-purple-200 text-purple-700 text-xs font-medium hover:bg-purple-50 disabled:opacity-50 cursor-pointer transition-colors"
+                >
+                  {aiBusy ? (
+                    <Loader2 size={12} className="animate-spin" />
+                  ) : (
+                    <RefreshCw size={11} />
+                  )}
+                  重新生成
+                </button>
+                <button
+                  type="button"
+                  disabled={aiBusy}
+                  onClick={() => void handleDeleteAiSummary()}
+                  title="清除此条 AI 总结"
+                  className="inline-flex items-center justify-center h-7 w-7 rounded-lg bg-white border border-slate-200 text-slate-500 hover:text-rose-600 hover:border-rose-200 disabled:opacity-50 cursor-pointer transition-colors"
+                >
+                  <Trash2 size={12} />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={aiBusy}
+                onClick={() => void handleGenerateAiSummary(false)}
+                className="inline-flex items-center gap-1.5 h-7 px-3 rounded-lg bg-purple-600 text-white text-xs font-medium hover:bg-purple-700 disabled:opacity-50 cursor-pointer transition-colors"
+              >
+                {aiBusy ? (
+                  <Loader2 size={12} className="animate-spin" />
+                ) : (
+                  <Sparkles size={12} />
+                )}
+                {aiBusy ? "正在多模态分析…" : "生成 AI 总结"}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {aiError && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-xs text-rose-700">
+            {aiError}
+          </div>
+        )}
+
+        {bm.aiSummary ? (
+          <div className="space-y-2 text-xs text-slate-800">
+            <p className="font-medium text-slate-900 leading-relaxed bg-white/80 border border-purple-100 rounded-lg px-2.5 py-2">
+              {bm.aiSummary.oneLiner}
+            </p>
+
+            {bm.aiSummary.keyPoints.length > 0 && (
+              <ul className="space-y-1 pl-4 list-disc text-slate-700 leading-relaxed">
+                {bm.aiSummary.keyPoints.map((pt, idx) => (
+                  <li key={`${idx}-${pt.slice(0, 16)}`}>{pt}</li>
+                ))}
+              </ul>
+            )}
+
+            {bm.aiSummary.valueNote && (
+              <div className="rounded-lg bg-purple-100/50 border border-purple-200/60 px-2.5 py-1.5 text-purple-950 leading-relaxed">
+                <span className="font-semibold text-purple-800">价值 / 行动建议：</span>
+                {bm.aiSummary.valueNote}
+              </div>
+            )}
+
+            {bm.aiSummary.keywords.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <span className="text-[10px] text-slate-400">关键词（点击加为标签）:</span>
+                {bm.aiSummary.keywords.map((kw) => {
+                  const alreadyTagged = currentTagsLower.has(kw.toLowerCase());
+                  return (
+                    <button
+                      key={kw}
+                      type="button"
+                      disabled={tagBusy || alreadyTagged}
+                      onClick={() => void mutateTags({ add: [kw] })}
+                      title={alreadyTagged ? "已添加为自定义标签" : `将「${kw}」加入自定义标签`}
+                      className={`inline-flex items-center gap-0.5 text-[11px] px-2 py-0.5 rounded-full border transition-colors ${
+                        alreadyTagged
+                          ? "bg-teal-50 border-teal-200 text-teal-700 cursor-default"
+                          : "bg-white border-purple-200/80 text-purple-800 hover:bg-purple-100/70 cursor-pointer"
+                      }`}
+                    >
+                      {alreadyTagged ? <Check size={10} /> : <Plus size={10} />}
+                      {kw}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[10px] text-slate-500 pt-1 border-t border-purple-200/50 tabular-nums">
+              {bm.aiSummary.inputSources.length > 0 && (
+                <span>分析来源: {bm.aiSummary.inputSources.join(" · ")}</span>
+              )}
+              <span>更新于 {formatMinute(bm.aiSummary.updatedAt)}</span>
+            </div>
+          </div>
+        ) : (
+          <p className="text-[11px] text-slate-500 leading-relaxed">
+            结合推文正文、引用推文、长文/归档外链与推文图片生成中文结构化总结，自动缓存至本地{" "}
+            <code className="bg-white/80 px-1 rounded">knowledge.db</code> 并加入站内检索与 MCP。
+          </p>
+        )}
+      </div>
+
       {/* 1. Personal Note & Reading Status */}
       <div className="rounded-xl border border-emerald-200/70 bg-emerald-50/35 p-3 space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">

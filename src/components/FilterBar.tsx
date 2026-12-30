@@ -18,6 +18,7 @@ import {
   FolderPlus,
   Hash,
   Brain,
+  Sparkles,
   Trash2,
   Check,
 } from "lucide-react";
@@ -210,7 +211,7 @@ export function FilterBar({
                   type="search"
                   enterKeyHint="search"
                   aria-label="搜索书签"
-                  placeholder="搜索书签、笔记、引用、长文、外链…"
+                  placeholder="搜索书签、AI 总结、笔记、引用、长文、外链…"
                   value={filters.q}
                   onChange={(e) => onChange({ q: e.target.value })}
                   onKeyDown={(e) => {
@@ -403,6 +404,23 @@ export function FilterBar({
             <span>有笔记</span>
             <span className={`tabular-nums text-[11px] ${filters.hasNote ? "text-emerald-100" : "text-emerald-600/80"}`}>
               {knowledgeCounts?.withNote ?? 0}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={filters.hasAiSummary}
+            onClick={() => onChange({ hasAiSummary: !filters.hasAiSummary })}
+            className={`h-7 px-2.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 border cursor-pointer transition-colors ${
+              filters.hasAiSummary
+                ? "bg-purple-600 border-purple-600 text-white shadow-xs"
+                : "bg-purple-50/60 border-purple-200/80 text-purple-800 hover:bg-purple-100/70"
+            }`}
+          >
+            <Sparkles size={12} />
+            <span>有 AI 总结</span>
+            <span className={`tabular-nums text-[11px] ${filters.hasAiSummary ? "text-purple-100" : "text-purple-600/80"}`}>
+              {knowledgeCounts?.withAiSummary ?? 0}
             </span>
           </button>
 
@@ -663,6 +681,20 @@ export function FilterBar({
                 aria-label="取消笔记筛选"
                 onClick={() => onChange({ hasNote: false })}
                 className="hover:text-emerald-950 cursor-pointer"
+              >
+                <X size={12} />
+              </button>
+            </span>
+          )}
+
+          {filters.hasAiSummary && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-purple-50 border border-purple-200 text-purple-800">
+              ✨ 有 AI 总结
+              <button
+                type="button"
+                aria-label="取消 AI 总结筛选"
+                onClick={() => onChange({ hasAiSummary: false })}
+                className="hover:text-purple-950 cursor-pointer"
               >
                 <X size={12} />
               </button>

@@ -12,6 +12,7 @@
 | --- | --- | --- | --- | --- |
 | [001-agent-knowledge-base](001-agent-knowledge-base/spec.md) | 本地 Agent 可连接的个人知识库 | `In Progress` | Phase 1 已落地 / Phase 2–4 规划完成 | 将 X Bookmarks 升级为面向本地 Agent（Antigravity / Codex / Claude Code）的个人知识库，涵盖混合检索、MCP、个人批注/标签/合集、外链归档、语义向量与异步沉淀 |
 | [002-interaction-driven-learning](002-interaction-driven-learning/spec.md) | 交互驱动的个人知识迭代 | `In Progress` | v0.2 · C1 最小可用版已落地 / C2–E 待实施 | 复用 001 的知识库与检索内核，记录追问和纠偏，按范围召回已确认的决策，支持溯源、修订与撤销。见[衔接计划](002-interaction-driven-learning/plan.md)与[验收手册](002-interaction-driven-learning/quickstart.md) |
+| [003-bookmark-ai-summary](003-bookmark-ai-summary/spec.md) | 收藏内容 AI 多模态总结 | `Implemented` | T001–T009 全部落地并通过回归验证 | 基于 Google AI Studio Gemini 多模态模型为书签（含推文、引用、长文、归档网页与图片）生成结构化中文总结，独立存储于 `knowledge.db`（Schema v5），打通前端、搜索、MCP、同步与批量回填 |
 
 ## 单个 Spec 目录约定
 
