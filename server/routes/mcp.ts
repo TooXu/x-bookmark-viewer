@@ -3,6 +3,8 @@ import fs from "fs";
 import { NextFunction, Request, Response, Router } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { createXBookmarksMcpServer, McpAccessLevel } from "../../mcp/server.js";
+import { isMcpOAuthEnabled, verifyOAuthAccessToken } from "../lib/mcp-oauth-store.js";
+import { getExpectedMcpResource, getMcpPublicOrigin } from "./oauth.js";
 
 const MIN_TOKEN_LENGTH = 32;
 const AUTH_FAIL_WINDOW_MS = 10 * 60 * 1000;
@@ -190,6 +192,11 @@ router.use((req: Request, res: Response, next: NextFunction) => {
     return;
   }
 
+  const reqOrigin = req.header("origin")?.trim();
+  if (reqOrigin) {
+    res.setHeader("Access-Control-Allow-Origin", reqOrigin);
+  }
+
   if (req.method === "OPTIONS") {
     res.status(204).end();
     return;
@@ -197,7 +204,8 @@ router.use((req: Request, res: Response, next: NextFunction) => {
 
   const expectedTokens = resolveMcpAuthTokens();
   const readonlyTokens = resolveMcpReadonlyTokens();
-  if (expectedTokens.length === 0) {
+  const oauthEnabled = isMcpOAuthEnabled();
+  if (expectedTokens.length === 0 && !oauthEnabled) {
     sendJsonRpcError(
       res,
       503,
@@ -224,11 +232,19 @@ router.use((req: Request, res: Response, next: NextFunction) => {
     accessLevel = "full";
   } else if (constantTimeAnyTokenMatch(provided, readonlyTokens)) {
     accessLevel = "readonly";
+  } else if (provided && oauthEnabled) {
+    const verified = verifyOAuthAccessToken(provided, getExpectedMcpResource(req));
+    if (verified) {
+      accessLevel = verified.accessLevel;
+    }
   }
 
   if (!accessLevel) {
     recordAuthFailure(clientIp, now);
-    res.setHeader("WWW-Authenticate", 'Bearer realm="x-bookmarks-mcp"');
+    const challenge = oauthEnabled
+      ? `Bearer realm="x-bookmarks-mcp", resource_metadata="${getMcpPublicOrigin(req)}/.well-known/oauth-protected-resource"`
+      : 'Bearer realm="x-bookmarks-mcp"';
+    res.setHeader("WWW-Authenticate", challenge);
     sendJsonRpcError(res, 401, -32000, "Unauthorized: valid Bearer token required");
     return;
   }

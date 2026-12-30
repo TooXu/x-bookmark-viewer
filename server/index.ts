@@ -15,6 +15,8 @@ import webpageRouter from "./routes/webpage";
 import mediaRouter from "./routes/media";
 import syncStatusRouter from "./routes/sync-status";
 import mcpRouter, { isRemoteMcpEnabled, resolveMcpAuthTokens, resolveMcpReadonlyTokens } from "./routes/mcp";
+import { isMcpOAuthEnabled } from "./lib/mcp-oauth-store";
+import { getOAuthOwnerMode, oauthRouter, wellKnownRouter } from "./routes/oauth";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -66,11 +68,17 @@ app.use("/api/media", mediaRouter);
 app.use("/api/sync-status", syncStatusRouter);
 
 if (isRemoteMcpEnabled()) {
+  const oauthEnabled = isMcpOAuthEnabled();
+  if (oauthEnabled) {
+    app.use("/.well-known", wellKnownRouter);
+    app.use("/oauth", oauthRouter);
+  }
   app.use("/mcp", mcpRouter);
   const authCount = resolveMcpAuthTokens().length;
   const readonlyCount = resolveMcpReadonlyTokens().length;
+  const oauthTag = oauthEnabled ? `on(${getOAuthOwnerMode()})` : "off";
   console.log(
-    `Remote MCP Streamable HTTP mounted at /mcp (learning=${isLearningEnabled() ? "on" : "off"}, auth=${authCount > 0 ? `configured(${authCount})` : "MISSING-FAIL-CLOSED"}, readonlyToken=${readonlyCount > 0 ? `configured(${readonlyCount})` : "off"})`
+    `Remote MCP Streamable HTTP mounted at /mcp (learning=${isLearningEnabled() ? "on" : "off"}, auth=${authCount > 0 ? `configured(${authCount})` : "MISSING-FAIL-CLOSED"}, readonlyToken=${readonlyCount > 0 ? `configured(${readonlyCount})` : "off"}, oauth=${oauthTag})`
   );
 }
 

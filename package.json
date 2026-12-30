@@ -12,6 +12,7 @@
     "mcp": "node dist-mcp/mcp/index.js",
     "test:learning": "node scripts/test-learning-c1.mjs",
     "test:mcp-http": "node scripts/test-mcp-http.mjs",
+    "test:mcp-oauth": "node scripts/test-mcp-oauth.mjs",
     "test:direction-b": "node scripts/test-direction-b.mjs",
     "test:direction-a": "node scripts/test-direction-a.mjs",
     "build": "tsc -b && tsc -p tsconfig.server.json && tsc -p tsconfig.mcp.json && vite build",

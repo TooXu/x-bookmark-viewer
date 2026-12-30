@@ -21,6 +21,7 @@
 | `CF_ACCESS_CLIENT_SECRET` | `<CF_ACCESS_CLIENT_SECRET>` | 可选：同上；单 Bearer 模式留空并省略该 Header |
 
 > **鉴权模式说明**：
+> - **OAuth 2.1 模式（ChatGPT / ChatGPT Dot / Claude.ai 远程连接器）**：开启 `X_MCP_OAUTH_ENABLED=1` 并配置 `X_MCP_PUBLIC_ORIGIN`、`X_MCP_OAUTH_CF_TEAM_DOMAIN`、`X_MCP_OAUTH_CF_AUD` 后，服务端自动暴露 RFC 9728（`/.well-known/oauth-protected-resource`）、RFC 8414（`/.well-known/oauth-authorization-server`）、RFC 7591 动态注册（`/oauth/register`）、PKCE `S256` 授权（`/oauth/authorize`）与令牌轮换（`/oauth/token`）。`/oauth/authorize` 与 `/oauth/manage` 保持在 Cloudflare Access 登录保护后面并执行服务端 RS256 JWT 验签；授权时可自选「7 工具完整读写」或「4 工具只读」，随时可在 `/oauth/manage` 一键吊销。
 > - **单 Bearer 模式（推荐，兼容单密钥安全库）**：在 Cloudflare Access 中保持主站 `/` 人类登录保护，仅对 `/mcp` 子路径挂载 Bypass 策略；客户端只需发送 `Authorization: Bearer <X_BOOKMARKS_MCP_TOKEN>` 1 个 Header。服务端支持同时配置主全权令牌文件（`X_MCP_AUTH_TOKEN_FILE`）与独立只读令牌文件（`X_MCP_READONLY_TOKEN_FILE`），且**每个令牌文件均支持多行独立客户端令牌**（每行一个 ≥32 字符令牌，`#` 开头为注释，文件变更自动热加载），可按客户端独立颁发与随时吊销。
 > - **双重认证模式（3 Header）**：若 `/mcp` 同时启用了 Cloudflare Access Service Auth，则客户端需同时发送 `Authorization`、`CF-Access-Client-Id` 与 `CF-Access-Client-Secret` 3 个 Header。
 
