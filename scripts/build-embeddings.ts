@@ -1,4 +1,5 @@
-import { getKnowledgeIndex } from "../mcp/knowledge.js";
+import { getKnowledgeIndex } from "../server/lib/knowledge-core.js";
+import { loadLocalEnv } from "../server/lib/env-loader.js";
 import {
   EmbeddableBookmarkInput,
   indexBookmarksEmbeddings,
@@ -27,6 +28,7 @@ function parseArgs(argv: string[]) {
 }
 
 async function main(): Promise<void> {
+  loadLocalEnv();
   const { limit, batchSize, rebuild, statusOnly } = parseArgs(process.argv.slice(2));
   const provider = resolveEmbeddingProvider();
   const currentStats = getEmbeddingStats();

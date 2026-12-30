@@ -120,3 +120,11 @@ npm run eval:retrieval
 ```bash
 git diff origin/main | grep -iE "(auth_token|ct0=|Bearer |gho_|sk-|/Users/[^/]+/)" || echo "CLEAN"
 ```
+
+## 6. 私人语料验收
+
+用本机 Ollama 拉取 `qwen3-embedding:0.6b`，将 `X_EMBED_PROVIDER=ollama` 和 `X_EMBED_MODEL=qwen3-embedding:0.6b` 写入未跟踪的 `.env.local`。执行 `npm run build:embeddings`，再次执行时未变化的分块应全部命中缓存。使用 `npm run build:embeddings -- --status` 核对模型与数量。
+
+在仓库外的数据目录创建权限 700 的 `evals/`，将至少 15 道预先标注的问题作为 JSON 数组放在 `evals/knowledge-eval.json`。每项含 `category`、`query`、非空 `expectedIds: string[]`、可选 `forbiddenIds: string[]`。先固定题目和标注，调参与验收用例分开。模型服务仅允许回环地址，不使用真实语料运行合成测试。
+
+运行 `npm run eval:private`，逐题首次命中名次按原题序保存在同目录 `retrieval-report.json`，控制台只输出分组指标。沿用合成集定义，Recall@5 统计前五条中命中任一标注来源的问题比例，MRR@10 对十名外的结果记零。四组共用原文向量，关闭摘要时重新计算词频。出现禁入命中、无向量或模型失败时命令非零退出。

@@ -222,6 +222,11 @@ async function main(): Promise<void> {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`  [${i + 1}/${candidates.length}] ${c.id} (@${c.authorHandle}) -> ERROR: ${msg}`);
       if (err instanceof AiSummaryError && err.code === "RATE_LIMITED") {
+        if (process.env.X_SUMMARY_STOP_ON_QUOTA === "1") {
+          console.error("[summarize:bookmarks] Paused on first quota limit.");
+          process.exitCode = 2;
+          break;
+        }
         consecutiveRateLimits++;
         if (consecutiveRateLimits >= 3) {
           console.error(

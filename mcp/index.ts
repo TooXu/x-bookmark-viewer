@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { loadLocalEnv } from "../server/lib/env-loader.js";
 import { isLearningEnabled } from "../server/lib/knowledge-store.js";
 import { createXBookmarksMcpServer } from "./server.js";
 
@@ -9,6 +10,7 @@ console.log = (...args: unknown[]) => {
 };
 
 async function main(): Promise<void> {
+  loadLocalEnv();
   const learningMode = isLearningEnabled();
   const server = createXBookmarksMcpServer({ runtime: "stdio" });
   const transport = new StdioServerTransport();

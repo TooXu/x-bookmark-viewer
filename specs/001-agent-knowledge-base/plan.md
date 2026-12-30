@@ -102,3 +102,9 @@ x-bookmark-viewer/
 ### Phase 4：选择性知识蒸馏（Janitor / Digest）与 Obsidian 导出
 - **目标**：形成「收藏 → 问答 → 批注 → 定期专题沉淀」的长期复利循环。
 - **核心交付**：`knowledge_digests` 表与 `xbookmarks_digest` 工具、周度高价值筛选提示词/脚本、Obsidian YAML Frontmatter 单向导出脚本。
+
+### P0 验收补充 · T008 与 T020
+
+- Web 和 MCP 统一使用 `server/lib/knowledge-core.ts` 加载书签、叠加知识、解析查询、过滤、BM25 排序及可选 RRF 融合。Web 单独映射媒体、命中标签、决策回链和分页，MCP 单独生成片段。相同条件下按相关性比较完整候选集，覆盖超过 30 条的分页。
+- 私人题集存于数据目录 `evals/`，与仓库合成回归隔离。冻结题目、预期来源和禁入来源后，交叉比较 BM25 / 混合检索与包含 / 排除 AI 总结四组。只在本机调用回环 Ollama，真实评测不得静默使用 mock 或降级结果。报告首条命中排名、Recall@5、MRR@10 和硬过滤违规数。
+- 真实向量只索引原始收藏与公开来源缓存，排除个人笔记、学习历史和 AI 总结，保证对照实验独立。未配置服务时继续使用 BM25。

@@ -23,6 +23,7 @@
     "prefetch:webpages": "tsx scripts/prefetch-webpages.ts",
     "build:embeddings": "tsx scripts/build-embeddings.ts",
     "summarize:bookmarks": "tsx scripts/summarize-bookmarks.ts",
+    "eval:private": "tsx scripts/eval-private.ts",
     "eval:retrieval": "tsx scripts/eval-retrieval.ts",
     "sync": "bash scripts/sync-bookmarks.sh",
     "sync:vps": "bash scripts/vps-sync.sh",

@@ -10,14 +10,12 @@ interface Props {
 
 export function AuthorCombobox({ value, authors, onChange }: Props) {
   const [open, setOpen] = useState(false);
-  const [inputVal, setInputVal] = useState(value);
+  const [draft, setDraft] = useState<string | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
   const rootRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    setInputVal(value);
-  }, [value]);
+  const inputVal = draft ?? value;
 
   const suggestions = useMemo(() => {
     const q = inputVal.trim().toLowerCase().replace(/^@/, "");
@@ -30,9 +28,8 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
       .slice(0, 12);
   }, [authors, inputVal]);
 
-  useEffect(() => {
-    setActiveIndex(0);
-  }, [inputVal, open]);
+  const safeActiveIndex =
+    suggestions.length > 0 ? Math.min(activeIndex, suggestions.length - 1) : 0;
 
   useEffect(() => {
     if (!open) return;
@@ -40,6 +37,7 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
         setOpen(false);
         const trimmed = inputVal.trim().replace(/^@/, "");
+        setDraft(null);
         if (trimmed !== value) onChange(trimmed);
       }
     };
@@ -48,14 +46,16 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
   }, [open, inputVal, value, onChange]);
 
   const selectAuthor = (handle: string) => {
-    setInputVal(handle);
+    setDraft(null);
+    setActiveIndex(0);
     onChange(handle);
     setOpen(false);
   };
 
   const clear = (e: React.MouseEvent) => {
     e.stopPropagation();
-    setInputVal("");
+    setDraft(null);
+    setActiveIndex(0);
     onChange("");
     setOpen(false);
     inputRef.current?.focus();
@@ -64,8 +64,12 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
-      if (!open) setOpen(true);
-      else if (suggestions.length > 0) setActiveIndex((i) => (i + 1) % suggestions.length);
+      if (!open) {
+        setActiveIndex(0);
+        setOpen(true);
+      } else if (suggestions.length > 0) {
+        setActiveIndex((i) => (i + 1) % suggestions.length);
+      }
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
       if (suggestions.length > 0) {
@@ -73,15 +77,22 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
       }
     } else if (e.key === "Enter") {
       e.preventDefault();
-      if (open && suggestions[activeIndex] && inputVal.trim() !== suggestions[activeIndex].handle) {
-        selectAuthor(suggestions[activeIndex].handle);
+      if (
+        open &&
+        suggestions[safeActiveIndex] &&
+        inputVal.trim() !== suggestions[safeActiveIndex].handle
+      ) {
+        selectAuthor(suggestions[safeActiveIndex].handle);
       } else {
-        onChange(inputVal.trim().replace(/^@/, ""));
+        const nextVal = inputVal.trim().replace(/^@/, "");
+        setDraft(null);
+        onChange(nextVal);
         setOpen(false);
       }
     } else if (e.key === "Escape") {
       setOpen(false);
-      setInputVal(value);
+      setDraft(null);
+      setActiveIndex(0);
       inputRef.current?.blur();
     }
   };
@@ -110,11 +121,18 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
           aria-autocomplete="list"
           placeholder="筛选作者..."
           value={inputVal}
-          onFocus={() => setOpen(true)}
-          onChange={(e) => {
-            setInputVal(e.target.value);
+          onFocus={() => {
+            setActiveIndex(0);
             setOpen(true);
-            if (!e.target.value.trim()) onChange("");
+          }}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            setActiveIndex(0);
+            setOpen(true);
+            if (!e.target.value.trim()) {
+              setDraft(null);
+              onChange("");
+            }
           }}
           onKeyDown={onKeyDown}
           className="w-full min-w-0 bg-transparent text-base sm:text-sm text-slate-900 placeholder:text-slate-400 outline-none"
@@ -134,6 +152,7 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
             tabIndex={-1}
             aria-label="展开作者列表"
             onClick={() => {
+              setActiveIndex(0);
               setOpen((o) => !o);
               inputRef.current?.focus();
             }}
@@ -164,7 +183,7 @@ export function AuthorCombobox({ value, authors, onChange }: Props) {
           ) : (
             suggestions.map((a, idx) => {
               const selected = value.toLowerCase() === a.handle.toLowerCase();
-              const focused = idx === activeIndex;
+              const focused = idx === safeActiveIndex;
               return (
                 <button
                   key={a.handle}

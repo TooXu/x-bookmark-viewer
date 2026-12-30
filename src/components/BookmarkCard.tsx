@@ -55,6 +55,7 @@ interface ArticleData {
 }
 
 const MATCH_LABELS: Partial<Record<MatchField, string>> = {
+  semantic: "语义匹配",
   note: "个人笔记",
   aiSummary: "AI 总结",
   customTag: "自定义标签",

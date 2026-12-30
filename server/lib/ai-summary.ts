@@ -873,6 +873,9 @@ async function callGeminiSingleModel(
           res.status,
           true
         );
+        if (res.status === 429 && process.env.X_SUMMARY_STOP_ON_QUOTA === "1") {
+          throw new AiSummaryError("RATE_LIMITED", lastError.message, 429, false);
+        }
         if (attempt < maxAttempts - 1) {
           await new Promise((r) => setTimeout(r, backoffMs));
           continue;

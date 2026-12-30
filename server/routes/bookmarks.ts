@@ -1,13 +1,16 @@
 import { Router, Request, Response } from "express";
 import {
+  getEmbeddingStats,
   isLearningEnabled,
   isLearningUiEnabled,
   listCollections,
 } from "../lib/knowledge-store";
-import { loadBookmarks, loadSearchableBookmarks } from "../lib/loader";
-import { matchRecord, matchesContentType, parseQuery, SearchableRecord } from "../lib/search";
+import { hasLocalEmbeddingProvider, resolveEmbeddingProvider } from "../lib/embeddings";
+import { loadBookmarks } from "../lib/loader";
+import { matchesType, rankKnowledge } from "../lib/knowledge-core";
+import { webMatchFields } from "../lib/search";
 import { ALL_TOPIC_LABELS } from "../lib/topics";
-import { ContentTypeFilter, MatchField, ReadStatus, SortMode } from "../lib/types";
+import { ContentTypeFilter, ReadStatus, SortMode } from "../lib/types";
 
 const router = Router();
 
@@ -110,12 +113,14 @@ router.get("/facets", (_req: Request, res: Response) => {
     customTags,
     collections,
     knowledgeCounts,
+    hybridAvailable: hasLocalEmbeddingProvider() && getEmbeddingStats().models.some(
+      m => m.model === resolveEmbeddingProvider().modelKey && m.count > 0
+    ),
     learningUiEnabled,
   });
 });
 
-router.get("/", (req: Request, res: Response) => {
-  const records = loadSearchableBookmarks();
+router.get("/", async (req: Request, res: Response) => {
   const learningUiEnabled = isLearningEnabled() && isLearningUiEnabled();
   const qRaw = ((req.query.q as string) || "").trim();
   const dateFrom = (req.query.from as string) || "";
@@ -154,38 +159,28 @@ router.get("/", (req: Request, res: Response) => {
   const page = Math.max(1, parseInt(req.query.page as string) || 1);
   const limit = Math.min(50, Math.max(5, parseInt(req.query.limit as string) || 20));
 
-  const pq = parseQuery(qRaw);
-  const hasQuery = Boolean(qRaw);
-
-  // Stage 1: apply query, author, date, and personal knowledge filters first
-  const baseMatches: { rec: SearchableRecord; score: number; matchedFields: MatchField[] }[] = [];
-
-  for (const rec of records) {
-    const b = rec.bm;
+  const matchMode = req.query.match_mode === "hybrid" || req.query.match_mode === "all"
+    ? req.query.match_mode : "bm25";
+  const unavailable = matchMode === "hybrid" && !hasLocalEmbeddingProvider();
+  const ranked = await rankKnowledge({
+    query: qRaw, author, dateFrom, dateTo, dateField,
+    matchMode: unavailable ? "bm25" : matchMode,
+  });
+  const bookmarks = loadBookmarks(ranked.index);
+  const hits = new Map(ranked.hits.map(hit => [hit.doc.id, hit]));
+  const baseMatches = [];
+  for (const b of bookmarks) {
+    const hit = hits.get(b.id);
+    if (!hit) continue;
     if (tweetIdFilter && b.id !== tweetIdFilter) continue;
     if (starredOnly && !b.starred) continue;
     if (hasNoteOnly && !b.note?.trim()) continue;
     if (hasAiSummaryOnly && !b.aiSummary?.oneLiner) continue;
-    if (hasLearningOnly && !(b.learningCount && b.learningCount > 0)) continue;
+    if (hasLearningOnly && !b.learningCount) continue;
     if (readStatusFilter && (b.readStatus || "unread") !== readStatusFilter) continue;
-    if (customTag && !rec.customTagsLower.includes(customTag)) continue;
-    if (collectionId && !(b.collections || []).some((c) => c.id === collectionId)) continue;
-
-    if (dateFrom || dateTo) {
-      const d = dateField === "posted" ? b.postedDate : b.bookmarkedDate;
-      if (dateFrom && d < dateFrom) continue;
-      if (dateTo && d > dateTo) continue;
-    }
-    if (author && !rec.authorLower.includes(author)) {
-      continue;
-    }
-    if (hasQuery) {
-      const m = matchRecord(rec, pq);
-      if (!m.matched) continue;
-      baseMatches.push({ rec, score: m.score, matchedFields: m.matchedFields });
-    } else {
-      baseMatches.push({ rec, score: 0, matchedFields: [] });
-    }
+    if (customTag && !hit.doc.customTagsLower.includes(customTag)) continue;
+    if (collectionId && !b.collections?.some(c => c.id === collectionId)) continue;
+    baseMatches.push({ bm: b, hit });
   }
 
   // Compute contextual counts for Content Type (filtered by selected topics, ignoring current type)
@@ -197,7 +192,7 @@ router.get("/", (req: Request, res: Response) => {
     link: 0,
   };
   for (const item of baseMatches) {
-    const b = item.rec.bm;
+    const b = item.bm;
     if (rawTopics.length > 0 && !rawTopics.every((t) => b.topics.includes(t))) continue;
     typeCounts.all++;
     if (b.isArticle) typeCounts.article++;
@@ -210,7 +205,7 @@ router.get("/", (req: Request, res: Response) => {
   const afterType =
     type === "all"
       ? baseMatches
-      : baseMatches.filter((item) => matchesContentType(item.rec.bm, type));
+      : baseMatches.filter((item) => matchesType(item.bm, type));
 
   const topicCounts: Record<string, number> = {};
   for (const label of ALL_TOPIC_LABELS) topicCounts[label] = 0;
@@ -218,10 +213,10 @@ router.get("/", (req: Request, res: Response) => {
   const finalMatches =
     rawTopics.length === 0
       ? afterType
-      : afterType.filter((item) => rawTopics.every((t) => item.rec.bm.topics.includes(t)));
+      : afterType.filter((item) => rawTopics.every((t) => item.bm.topics.includes(t)));
 
   for (const item of finalMatches) {
-    for (const t of item.rec.bm.topics) {
+    for (const t of item.bm.topics) {
       topicCounts[t] = (topicCounts[t] || 0) + 1;
     }
   }
@@ -231,26 +226,26 @@ router.get("/", (req: Request, res: Response) => {
   if (sort === "posted") {
     sorted.sort(
       (a, b) =>
-        b.rec.bm.postedAt.localeCompare(a.rec.bm.postedAt) ||
-        b.rec.bm.bookmarkedAt.localeCompare(a.rec.bm.bookmarkedAt)
+        b.bm.postedAt.localeCompare(a.bm.postedAt) ||
+        b.bm.bookmarkedAt.localeCompare(a.bm.bookmarkedAt)
     );
   } else if (sort === "likes") {
     sorted.sort(
       (a, b) =>
-        b.rec.bm.engagement.likes - a.rec.bm.engagement.likes ||
-        b.rec.bm.bookmarkedAt.localeCompare(a.rec.bm.bookmarkedAt)
+        b.bm.engagement.likes - a.bm.engagement.likes ||
+        b.bm.bookmarkedAt.localeCompare(a.bm.bookmarkedAt)
     );
   } else if (sort === "bookmarks") {
     sorted.sort(
       (a, b) =>
-        b.rec.bm.engagement.bookmarks - a.rec.bm.engagement.bookmarks ||
-        b.rec.bm.bookmarkedAt.localeCompare(a.rec.bm.bookmarkedAt)
+        b.bm.engagement.bookmarks - a.bm.engagement.bookmarks ||
+        b.bm.bookmarkedAt.localeCompare(a.bm.bookmarkedAt)
     );
-  } else if (sort === "relevance" && hasQuery) {
+  } else if (sort === "relevance" && qRaw) {
     sorted.sort(
       (a, b) =>
-        b.score - a.score ||
-        b.rec.bm.bookmarkedAt.localeCompare(a.rec.bm.bookmarkedAt)
+        b.hit.score - a.hit.score ||
+        b.bm.bookmarkedAt.localeCompare(a.bm.bookmarkedAt)
     );
   }
 
@@ -258,9 +253,10 @@ router.get("/", (req: Request, res: Response) => {
   const totalPages = Math.max(1, Math.ceil(total / limit));
   const safePage = Math.min(page, totalPages);
   const start = (safePage - 1) * limit;
-  const items = sorted.slice(start, start + limit).map(({ rec, matchedFields }) =>
-    matchedFields.length > 0 ? { ...rec.bm, matchedFields } : rec.bm
-  );
+  const items = sorted.slice(start, start + limit).map(({ bm, hit }) => {
+    const matchedFields = webMatchFields(hit);
+    return matchedFields.length ? { ...bm, matchedFields } : bm;
+  });
 
   res.setHeader("Cache-Control", "no-store");
   res.json({
@@ -270,7 +266,8 @@ router.get("/", (req: Request, res: Response) => {
     totalPages,
     limit,
     sort,
-    highlightTerms: pq.positiveTerms,
+    highlightTerms: [...ranked.pq.phrases, ...ranked.queryTerms],
+    retrievalMode: unavailable ? "bm25_fallback" : ranked.retrievalMode,
     typeCounts,
     topicCounts,
   });

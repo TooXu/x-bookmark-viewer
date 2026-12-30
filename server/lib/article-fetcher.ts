@@ -75,7 +75,9 @@ function readCliSource(): string | null {
     if (fs.existsSync(srcPath)) {
       return fs.readFileSync(srcPath, "utf8");
     }
-  } catch {}
+  } catch {
+    // ignore missing local CLI source
+  }
   return null;
 }
 
@@ -112,7 +114,9 @@ function getCookies(): { ct0: string; authToken: string; cookieHeader: string } 
         };
       }
     }
-  } catch {}
+  } catch {
+    // ignore unreadable primary cookie file
+  }
 
   // Fallback: /tmp/x_cookies.txt (line 1 = ct0, line 2 = auth_token)
   try {
@@ -130,7 +134,9 @@ function getCookies(): { ct0: string; authToken: string; cookieHeader: string } 
         };
       }
     }
-  } catch {}
+  } catch {
+    // ignore unreadable fallback cookie file
+  }
 
   return null;
 }
@@ -155,7 +161,9 @@ function findParentTweetId(urlOrId: string): string | null {
       if (bm.url === urlOrId) return bm.id;
       if (bm.links && bm.links.some((l) => l.includes(urlOrId))) return bm.id;
     }
-  } catch {}
+  } catch {
+    // ignore bookmark lookup failures
+  }
   return null;
 }
 

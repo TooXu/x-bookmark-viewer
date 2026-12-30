@@ -34,6 +34,7 @@ export default function App() {
     loading,
     filters,
     highlightTerms,
+    fallback,
     typeCounts,
     topicCounts,
     isFiltered,
@@ -170,6 +171,8 @@ export default function App() {
       {view === "feed" && (
         <FilterBar
           filters={filters}
+          hybridAvailable={facets?.hybridAvailable}
+          fallback={fallback}
           total={total}
           loading={loading}
           isFiltered={isFiltered}

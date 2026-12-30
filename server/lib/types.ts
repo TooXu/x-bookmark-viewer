@@ -86,6 +86,7 @@ export interface RawBookmark {
 export type ContentTypeFilter = "all" | "article" | "image" | "video" | "link";
 export type SortMode = "bookmarked" | "posted" | "likes" | "bookmarks" | "relevance";
 export type MatchField =
+  | "semantic"
   | "text"
   | "quoted"
   | "article"

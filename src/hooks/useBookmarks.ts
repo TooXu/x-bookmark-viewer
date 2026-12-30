@@ -12,6 +12,7 @@ import type {
 
 export interface BookmarkFilters {
   q: string;
+  matchMode: "bm25" | "all" | "hybrid";
   from: string;
   to: string;
   dateField: DateFieldMode;
@@ -31,6 +32,7 @@ export interface BookmarkFilters {
 
 export const INITIAL_FILTERS: BookmarkFilters = {
   q: "",
+  matchMode: "bm25",
   from: "",
   to: "",
   dateField: "bookmarked",
@@ -56,6 +58,7 @@ export function useBookmarks() {
   const [loading, setLoading] = useState(false);
   const [filters, setFilters] = useState<BookmarkFilters>(INITIAL_FILTERS);
   const [debouncedQ, setDebouncedQ] = useState("");
+  const [fallback, setFallback] = useState(false);
   const [highlightTerms, setHighlightTerms] = useState<string[]>([]);
   const [typeCounts, setTypeCounts] = useState<Record<ContentTypeFilter, number>>({
     all: 0,
@@ -80,6 +83,7 @@ export function useBookmarks() {
     author,
     type,
     sort,
+    matchMode,
     topics,
     starred,
     hasNote,
@@ -107,6 +111,7 @@ export function useBookmarks() {
       author,
       type,
       sort: effectiveSort,
+      match_mode: matchMode,
       page: String(page),
       limit: "20",
     });
@@ -131,6 +136,7 @@ export function useBookmarks() {
         setTotal(data.total);
         setPage(data.page);
         setTotalPages(data.totalPages);
+        setFallback(data.retrievalMode === "bm25_fallback");
         setHighlightTerms(data.highlightTerms || []);
         if (data.typeCounts) setTypeCounts(data.typeCounts);
         if (data.topicCounts) setTopicCounts(data.topicCounts);
@@ -157,6 +163,7 @@ export function useBookmarks() {
     author,
     type,
     sort,
+    matchMode,
     topics,
     starred,
     hasNote,
@@ -234,6 +241,7 @@ export function useBookmarks() {
     loading,
     filters,
     highlightTerms,
+    fallback,
     typeCounts,
     topicCounts,
     isFiltered,

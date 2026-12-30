@@ -68,3 +68,9 @@
 
 ### `GET /api/webpage-content?url=<encoded>&refresh=0|1`
 - 优先读取 `cache/webpages/<sha1>.md`；未命中且允许在线抓取时，经 SSRF 校验后使用 Readability 提取 Markdown 并落盘缓存返回 `{ title, siteName, content, cached, fetchedAt }`。
+
+### 共享检索补充
+
+`GET /api/bookmarks` 增加可选 `match_mode=bm25|all|hybrid`，默认 bm25。与 MCP 共享查询语法、候选与评分。相关性排序使用 `sort=relevance`，原有日期排序与筛选保持兼容。响应的 `retrievalMode` 表示实际执行模式，含向量不可用时的 `bm25_fallback`。不启用学习轨迹、私有别名或反馈。
+
+`GET /api/bookmarks/facets` 的 `hybridAvailable` 表示本机回环 Ollama 已配置匹配的向量索引。Web 搜索框允许切换关键词、全词与混合模式，混合检索仅使用回环模型，默认不发送查询给云端模型。不可用时显示关键词回退提示。

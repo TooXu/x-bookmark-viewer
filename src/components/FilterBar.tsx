@@ -36,6 +36,8 @@ import { DateRangePicker } from "./DateRangePicker";
 
 interface Props {
   filters: BookmarkFilters;
+  hybridAvailable?: boolean;
+  fallback: boolean;
   total: number;
   loading: boolean;
   isFiltered: boolean;
@@ -69,16 +71,18 @@ const READ_STATUS_LABELS: Record<ReadStatus, string> = {
 };
 
 const SYNTAX_EXAMPLES = [
-  { query: "AI 工作流", desc: "空格分隔，同时包含两个词（AND）" },
+  { query: "AI 工作流", desc: "按相关性检索，选择「全词」要求所有分词命中" },
   { query: "agent -广告", desc: "前缀 - 排除包含该词的结果" },
   { query: '"Loop Engineering"', desc: "双引号精确匹配完整短语" },
   { query: "domain:github.com", desc: "限定外链域名（如 github.com）" },
-  { query: "tag:待实践", desc: "按主题或自定义标签精确匹配" },
+  { query: "tag:待实践", desc: "按主题或自定义标签筛选" },
   { query: "author:dotey", desc: "在搜索框内直接限定作者" },
 ];
 
 export function FilterBar({
   filters,
+  hybridAvailable,
+  fallback,
   total,
   loading,
   isFiltered,
@@ -320,6 +324,9 @@ export function FilterBar({
           </div>
         </div>
 
+        {fallback && !loading && filters.matchMode === "hybrid" && filters.q.trim() && (
+          <p role="status" className="text-xs text-amber-700">语义模型暂不可用，已显示关键词结果。</p>
+        )}
         {/* Row 2: Content Type Tabs + Date Range Picker */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 pt-0.5">
           <div
@@ -373,6 +380,23 @@ export function FilterBar({
 
         {/* Row 2.5: Personal Knowledge Quick Filters (Starred / Has Note / Learning Backlinks / Read Status) */}
         <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+          {filters.q.trim() && (
+            <select
+              aria-label="检索模式"
+              className="h-7 px-2 rounded-full text-xs font-medium border border-blue-200 bg-blue-50 text-blue-700 cursor-pointer"
+              value={filters.matchMode}
+              onChange={(e) => onChange({
+                matchMode: e.target.value as BookmarkFilters["matchMode"],
+                sort: "relevance",
+              })}
+            >
+              <option value="bm25">关键词</option>
+              <option value="all">全词匹配</option>
+              {(hybridAvailable || filters.matchMode === "hybrid") && (
+                <option value="hybrid">混合检索</option>
+              )}
+            </select>
+          )}
           <button
             type="button"
             aria-pressed={filters.starred}

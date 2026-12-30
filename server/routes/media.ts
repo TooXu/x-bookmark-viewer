@@ -15,6 +15,7 @@ router.use(
 );
 
 router.use((_err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  void _next;
   res.status(404).json({ error: "Media file not found" });
 });
 

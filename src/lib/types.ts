@@ -3,6 +3,7 @@ export type DateFieldMode = "bookmarked" | "posted";
 export type ContentTypeFilter = "all" | "article" | "image" | "video" | "link";
 export type ReadStatus = "unread" | "reading" | "read" | "archived";
 export type MatchField =
+  | "semantic"
   | "text"
   | "quoted"
   | "article"
@@ -101,6 +102,7 @@ export interface BookmarksResponse {
   totalPages: number;
   sort?: SortMode;
   highlightTerms?: string[];
+  retrievalMode?: "bm25" | "all" | "filter_only" | "hybrid_rrf" | "bm25_fallback";
   typeCounts?: Record<ContentTypeFilter, number>;
   topicCounts?: Record<string, number>;
 }
@@ -132,6 +134,7 @@ export interface KnowledgeCounts {
 }
 
 export interface FacetsResponse {
+  hybridAvailable?: boolean;
   authors: AuthorFacet[];
   domains: { domain: string; count: number }[];
   topics: { label: string; count: number }[];

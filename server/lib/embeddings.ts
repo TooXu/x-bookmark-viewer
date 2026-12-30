@@ -91,6 +91,12 @@ function buildMockEmbedding(text: string, dims = 64): Float32Array {
   return l2Normalize(vec);
 }
 
+export function hasLocalEmbeddingProvider(): boolean {
+  const base = process.env.X_OLLAMA_URL || "http://127.0.0.1:11434";
+  return resolveEmbeddingProvider().provider === "ollama" && URL.canParse(base) &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(new URL(base).hostname);
+}
+
 export function resolveEmbeddingProvider(): EmbeddingProvider {
   const kindRaw = (process.env.X_EMBED_PROVIDER || "none").trim().toLowerCase();
 
@@ -119,6 +125,7 @@ export function resolveEmbeddingProvider(): EmbeddingProvider {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ model, input: texts }),
+          redirect: "error",
           signal: AbortSignal.timeout(15_000),
         });
         if (!res.ok) {

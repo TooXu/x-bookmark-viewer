@@ -15,7 +15,7 @@
   - `query: string` — 自然语言查询或内联语法（`author:`、`domain:`、`topic:`、`type:`、`"短语"`、`-排除`）
   - `author?: string` / `topic?: string` / `type?: "all" | "article" | "image" | "video" | "link"`
   - `date_from?: YYYY-MM-DD` / `date_to?: YYYY-MM-DD` / `date_field?: "bookmarked" | "posted"`
-  - `match_mode?: "bm25" | "all"`（Phase 3 扩展 `"hybrid"`，默认自适应：`hybrid` 可用时走 RRF，否则自动退回 `bm25`）
+  - `match_mode?: "bm25" | "all" | "hybrid"`（默认 `bm25`，向量不可用时退回 `bm25`）
   - *(Phase 2 新增可选过滤)* `custom_tag?: string` / `collection?: string` / `starred_only?: boolean` / `has_note?: boolean`
   - `limit?: number (1..30, default 10)` / `offset?: number (default 0)`
   - `response_format?: "markdown" | "json" (default "markdown")`

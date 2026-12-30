@@ -173,6 +173,7 @@ async function run() {
   const base1 = `http://127.0.0.1:${port1}`;
   const srv1 = startServer({
     PORT: String(port1),
+    X_EMBED_PROVIDER: "none",
     HOST: "127.0.0.1",
     NODE_ENV: "development",
     X_DATA_DIR: tmpDir,
@@ -271,6 +272,28 @@ async function run() {
     assert.equal(filteredAll.items[0].id, "A1");
     assert.equal(filteredAll.items[0].collections[0].name, "核心知识架构");
 
+    // Same candidates and order, including partial matches, exclusions and fallback.
+    await withMcpClient({ X_DATA_DIR: tmpDir, X_EMBED_PROVIDER: "none" }, async (client) => {
+      for (const [query, mode] of [
+        ["QuantumWAL animations", "bm25"],
+        ["QuantumWAL animations", "all"],
+        ['"QuantumWAL" -author:other_dev', "hybrid"],
+        ["tag:待实践", "bm25"],
+      ]) {
+        const result = await client.callTool({
+          name: "xbookmarks_search",
+          arguments: { query, match_mode: mode, response_format: "json" },
+        });
+        const mcp = JSON.parse(result.content[0].text);
+        const params = new URLSearchParams({ q: query, sort: "relevance", match_mode: mode });
+        const web = await (await fetch(`${base1}/api/bookmarks?${params}`)).json();
+        assert.deepEqual(web.items.map(b => b.id), mcp.items.map(b => b.id), query);
+        assert.equal(web.total, mcp.total);
+        if (mode === "hybrid") assert.equal(web.retrievalMode, "bm25_fallback");
+      }
+    });
+    pass("Web and MCP share BM25 ranking, hard filters and hybrid fallback");
+
     // Search quoted tweet, personal note, and custom tag
     const qQuoted = await (await fetch(`${base1}/api/bookmarks?q=QuantumWAL`)).json();
     assert.equal(qQuoted.total, 1);
@@ -284,6 +307,19 @@ async function run() {
     assert.equal(qCustomTag.total, 1);
     assert.ok(qCustomTag.items[0].matchedFields.includes("customTag"));
     pass("Custom tags, collections, combined knowledge filters, and full-text search (quoted/note/customTag) work cleanly");
+
+    const extra = Array.from({ length: 36 }, (_, i) => JSON.stringify({
+      id: "page_" + i, text: "paginationfixture", bookmarkedAt: "2025-01-01T00:00:00Z",
+    }));
+    fs.appendFileSync(path.join(tmpDir, "bookmarks.jsonl"), extra.join("\n") + "\n");
+    const secondPage = await (await fetch(
+      `${base1}/api/bookmarks?q=paginationfixture&sort=relevance&page=2&limit=30`
+    )).json();
+    assert.equal(secondPage.total, 36);
+    assert.equal(secondPage.items.length, 6);
+    assert.equal(secondPage.items[0].id, "page_30");
+    assert.equal(secondPage.items[0].fieldTf, undefined);
+    pass("Web paginates the full candidate set independently of the MCP result limit");
   } finally {
     await stopServer(srv1.proc);
   }

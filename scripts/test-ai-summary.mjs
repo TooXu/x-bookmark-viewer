@@ -483,6 +483,32 @@ async function run() {
     assert.equal(uncfg.configured, false);
     assert.equal(uncfg.provider, "none");
 
+    // The backfill must issue exactly one request on the first quota rejection.
+    const mockQuota = `
+      import { MockAgent, setGlobalDispatcher } from "undici";
+      const agent = new MockAgent();
+      agent.disableNetConnect();
+      setGlobalDispatcher(agent);
+      agent.get("https://generativelanguage.googleapis.com")
+        .intercept({ method: "POST", path: /.*/ })
+        .reply(429, "quota");
+      process.argv = ["node", "summarize", "--limit", "3", "--delay-ms", "0", "--no-images"];
+      await import("./scripts/summarize-bookmarks.ts");
+    `;
+    await assert.rejects(
+      execFileAsync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", mockQuota], {
+        cwd: PROJECT_ROOT,
+        env: {
+          ...testEnv,
+          X_SUMMARY_PROVIDER: "gemini",
+          X_SUMMARY_API_KEY: "synthetic",
+          X_SUMMARY_STOP_ON_QUOTA: "1",
+          X_SUMMARY_INCLUDE_VIDEO: "0",
+        },
+      }),
+      err => err.code === 2 && /"processed": 1/.test(err.stdout) && /Paused on first quota/.test(err.stderr)
+    );
+
     // 13. Constitution I check: bookmarks.jsonl MUST remain byte-for-byte untouched
     const jsonlHashAfter = crypto
       .createHash("sha256")

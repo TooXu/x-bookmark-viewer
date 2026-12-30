@@ -65,3 +65,7 @@ VPS_HOST=vps npm run deploy:vps
 ```
 
 脚本会自动同步代码（排除 `.env.local`、`node_modules`、本地数据）、在远端执行 `npm run build`、重启 `x-bookmark-viewer.service` 并校验 `/api/stats` 与 `/api/ai-summary/status`。
+
+## 5. 分批回填与限额保护
+
+先用 `--dry-run` 确认范围，抽检 10 条的输入来源、摘要事实、要点及关键词，再按批次运行。使用 `X_SUMMARY_INCLUDE_VIDEO=0` 禁用视频上传，`X_SUMMARY_STOP_ON_QUOTA=1` 令首次 Gemini 429 立即中止请求与后续队列，退出码 2。保留已落库结果，恢复时不传 `--force`。不得把逐条输出、私有题集或密钥放进公开仓库。
