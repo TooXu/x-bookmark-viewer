@@ -713,72 +713,77 @@ export function BookmarkCard({
         </div>
       )}
 
-      {/* Sticky Footer */}
+      {/* Topic tags (collapsed only): own row, left-aligned, muted */}
+      {!expanded && visibleTopics.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 mt-3">
+          {visibleTopics.map((topic) => {
+            const active = activeTopics.includes(topic);
+            return (
+              <button
+                key={topic}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTopicClick?.(topic);
+                }}
+                className={`text-[11px] px-2 py-0.5 rounded-full border cursor-pointer transition-colors duration-150 ${
+                  active
+                    ? "bg-blue-600 border-blue-600 text-white"
+                    : "bg-slate-50 border-slate-200/80 text-slate-600 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700"
+                }`}
+              >
+                {topic}
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Footer: single row — stats left, actions right */}
       <div
-        className={`flex flex-wrap items-center justify-between gap-2 mt-3 ${
+        className={`flex items-center justify-between gap-2 mt-3 ${
           expanded
             ? "sticky bottom-0 z-10 -mx-3.5 sm:-mx-4 -mb-3.5 sm:-mb-4 px-3.5 sm:px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] rounded-b-2xl bg-white/95 backdrop-blur-md border-t border-slate-200/80 shadow-[0_-8px_20px_-10px_rgba(15,23,42,0.16)]"
             : "pt-2.5 border-t border-slate-100"
         }`}
       >
-        <div className="flex items-center gap-3.5 text-xs text-slate-500 tabular-nums">
-          <span className="flex items-center gap-1">
+        <div className="flex items-center gap-2.5 sm:gap-3.5 text-xs text-slate-500 tabular-nums min-w-0">
+          <span className="flex items-center gap-1" title="点赞">
             <Heart size={13} className="text-slate-400" /> {fmtNum(bm.engagement.likes)}
           </span>
-          <span className="flex items-center gap-1">
+          <span className="flex items-center gap-1" title="转推">
             <Repeat size={13} className="text-slate-400" /> {fmtNum(bm.engagement.retweets)}
           </span>
-          <span className="flex items-center gap-1">
+          <span className="flex items-center gap-1" title="回复">
             <MessageCircle size={13} className="text-slate-400" /> {fmtNum(bm.engagement.replies)}
           </span>
-          <span className="flex items-center gap-1">
+          <span className="flex items-center gap-1" title="收藏">
             <Bookmark size={13} className="text-slate-400" /> {fmtNum(bm.engagement.bookmarks)}
           </span>
         </div>
 
-        <div className="flex flex-wrap items-center justify-end gap-1.5 ml-auto">
-          {!expanded &&
-            visibleTopics.map((topic) => {
-              const active = activeTopics.includes(topic);
-              return (
-                <button
-                  key={topic}
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onTopicClick?.(topic);
-                  }}
-                  className={`text-[11px] px-2 py-0.5 rounded-full border cursor-pointer transition-colors duration-150 ${
-                    active
-                      ? "bg-blue-600 border-blue-600 text-white"
-                      : "bg-slate-50 border-slate-200/80 text-slate-600 hover:bg-blue-50 hover:border-blue-200 hover:text-blue-700"
-                  }`}
-                >
-                  {topic}
-                </button>
-              );
-            })}
-
+        <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
           <button
             type="button"
             disabled={aiBusy}
             onClick={handleQuickAiSummary}
             title={bm.aiSummary ? "查看完整 AI 多模态总结" : "使用 Gemini 生成多模态 AI 总结"}
-            className={`inline-flex items-center gap-1 text-xs font-medium px-2 py-1 rounded-lg border whitespace-nowrap cursor-pointer transition-colors duration-150 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500/30 ${
+            aria-label="AI 总结"
+            className={`inline-flex items-center justify-center gap-1 h-9 w-9 sm:h-8 sm:w-auto sm:px-2 rounded-lg text-xs font-medium whitespace-nowrap cursor-pointer transition-colors duration-150 disabled:opacity-60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-500/30 ${
               bm.aiSummary
-                ? "bg-purple-50 border-purple-200/80 text-purple-700 hover:bg-purple-100/70"
-                : "bg-slate-50 border-slate-200/80 text-slate-600 hover:bg-purple-50 hover:border-purple-200 hover:text-purple-700"
+                ? "bg-purple-50 text-purple-700 hover:bg-purple-100/70"
+                : "text-slate-500 hover:bg-purple-50 hover:text-purple-700"
             }`}
           >
             {aiBusy ? (
               <>
-                <Loader2 size={12} className="animate-spin text-purple-600 shrink-0" />
-                <span>总结中…</span>
+                <Loader2 size={14} className="animate-spin text-purple-600 shrink-0" />
+                <span className="hidden sm:inline">总结中…</span>
               </>
             ) : (
               <>
-                <Sparkles size={12} className={bm.aiSummary ? "text-purple-600 shrink-0" : "shrink-0"} />
-                <span>{bm.aiSummary ? "AI 总结" : "AI 总结"}</span>
+                <Sparkles size={14} className={bm.aiSummary ? "text-purple-600 shrink-0" : "shrink-0"} />
+                <span className="hidden sm:inline">AI 总结</span>
               </>
             )}
           </button>
@@ -790,13 +795,13 @@ export function BookmarkCard({
             title={bm.starred ? "取消星标" : "加星标精选"}
             aria-label={bm.starred ? "取消星标" : "加星标精选"}
             aria-pressed={Boolean(bm.starred)}
-            className={`inline-flex items-center justify-center p-1.5 rounded-lg cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30 ${
+            className={`inline-flex items-center justify-center h-9 w-9 sm:h-8 sm:w-8 rounded-lg cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500/30 ${
               bm.starred
                 ? "text-amber-500 bg-amber-50 hover:bg-amber-100/70"
                 : "text-slate-400 hover:text-amber-500 hover:bg-slate-100/80"
             }`}
           >
-            <Star size={14} className={bm.starred ? "fill-amber-400" : ""} />
+            <Star size={15} className={bm.starred ? "fill-amber-400" : ""} />
           </button>
 
           <button
@@ -804,17 +809,13 @@ export function BookmarkCard({
             onClick={handleCopyLink}
             title={copied ? "已复制链接" : "复制链接"}
             aria-label={copied ? "已复制推文链接" : "复制推文链接"}
-            className={`inline-flex items-center justify-center p-1.5 rounded-lg cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
+            className={`inline-flex items-center justify-center h-9 w-9 sm:h-8 sm:w-8 rounded-lg cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
               copied
                 ? "text-emerald-600 bg-emerald-50"
                 : "text-slate-500 hover:text-blue-600 hover:bg-slate-100/80"
             }`}
           >
-            {copied ? (
-              <Check size={13} className="shrink-0" />
-            ) : (
-              <Copy size={13} className="shrink-0" />
-            )}
+            {copied ? <Check size={14} className="shrink-0" /> : <Copy size={14} className="shrink-0" />}
           </button>
 
           <a
@@ -822,16 +823,20 @@ export function BookmarkCard({
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => e.stopPropagation()}
-            className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-blue-600 px-1.5 py-0.5 no-underline transition-colors"
+            title="在 X 打开原推"
+            aria-label="在 X 打开原推"
+            className="inline-flex items-center justify-center h-9 w-9 sm:h-8 sm:w-8 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-slate-100/80 no-underline cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30"
           >
-            <ExternalLink size={12} /> X
+            <ExternalLink size={14} />
           </a>
+
+          <span className="mx-1 h-4 w-px bg-slate-200 hidden sm:block" aria-hidden="true" />
 
           <button
             type="button"
             aria-expanded={expanded}
             onClick={toggleExpand}
-            className={`inline-flex items-center gap-1 text-xs font-medium px-3 sm:px-2.5 py-1.5 sm:py-1 rounded-lg border whitespace-nowrap cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
+            className={`inline-flex items-center justify-center gap-1 text-xs font-medium h-9 sm:h-8 px-3 rounded-lg border whitespace-nowrap cursor-pointer transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/30 ${
               expanded
                 ? "bg-slate-900 border-slate-900 text-white hover:bg-slate-800"
                 : "bg-blue-50/70 border-blue-200/70 text-blue-700 hover:bg-blue-100/70"
