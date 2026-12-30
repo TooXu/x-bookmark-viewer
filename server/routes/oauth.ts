@@ -419,6 +419,14 @@ oauthRouter.get("/authorize", async (req: Request, res: Response) => {
     return;
   }
 
+  // Browsers apply form-action to the redirect that follows a form POST, so the
+  // validated (pre-registered) redirect_uri origin must be allowed explicitly.
+  const redirectOrigin = new URL(params.redirectUri).origin;
+  res.setHeader(
+    "Content-Security-Policy",
+    `default-src 'none'; style-src 'unsafe-inline'; form-action 'self' ${redirectOrigin}`
+  );
+
   const isHttps = getMcpPublicOrigin(req).startsWith("https://");
   const csrfToken = issueCsrfToken(res, isHttps);
   const preferReadonly = params.scope === "mcp:readonly";

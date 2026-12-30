@@ -282,6 +282,8 @@ async function runTests() {
         headers: { "Cf-Access-Jwt-Assertion": validOwnerJwt },
       });
       assert.equal(goodGet.status, 200);
+      const csp = goodGet.headers.get("content-security-policy") || "";
+      assert.match(csp, /form-action 'self' https:\/\/chatgpt\.com(;|$)/, "CSP form-action must allow the registered redirect origin");
       const html = await goodGet.text();
       assert.match(html, /ChatGPT Dot/);
       assert.match(html, /owner@example\.test/);
