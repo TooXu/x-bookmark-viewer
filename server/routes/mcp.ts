@@ -10,57 +10,78 @@ const MAX_AUTH_FAILS_PER_WINDOW = 20;
 const MAX_TRACKED_IPS = 1000;
 
 const authFailuresByIp = new Map<string, number[]>();
-const tokenFileCache = new Map<string, { mtimeMs: number; token: string | null }>();
+const tokenFileCache = new Map<string, { mtimeMs: number; size: number; tokens: string[] }>();
 
 export function isRemoteMcpEnabled(): boolean {
   const v = (process.env.X_MCP_ENABLED || "").trim().toLowerCase();
   return v === "1" || v === "true" || v === "on";
 }
 
-function readTokenFromFile(filePath: string): string | null {
+function readTokensFromFile(filePath: string): string[] {
   try {
     const st = fs.statSync(filePath);
     const cached = tokenFileCache.get(filePath);
-    if (cached && cached.mtimeMs === st.mtimeMs) {
-      return cached.token;
+    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+      return cached.tokens;
     }
     const raw = fs.readFileSync(filePath, "utf-8");
-    const token =
-      raw
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line.length > 0 && !line.startsWith("#")) || "";
-    const resolved = token.length >= MIN_TOKEN_LENGTH ? token : null;
-    tokenFileCache.set(filePath, { mtimeMs: st.mtimeMs, token: resolved });
-    return resolved;
+    const tokens = Array.from(
+      new Set(
+        raw
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.length >= MIN_TOKEN_LENGTH && !line.startsWith("#"))
+      )
+    );
+    tokenFileCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, tokens });
+    return tokens;
   } catch {
-    tokenFileCache.set(filePath, { mtimeMs: -1, token: null });
-    return null;
+    tokenFileCache.set(filePath, { mtimeMs: -1, size: -1, tokens: [] });
+    return [];
   }
 }
 
-export function resolveMcpAuthToken(): string | null {
+function parseEnvTokens(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[\r\n,]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= MIN_TOKEN_LENGTH)
+    )
+  );
+}
+
+export function resolveMcpAuthTokens(): string[] {
   const fromEnv = (process.env.X_MCP_AUTH_TOKEN || "").trim();
   if (fromEnv) {
-    return fromEnv.length >= MIN_TOKEN_LENGTH ? fromEnv : null;
+    return parseEnvTokens(fromEnv);
   }
   const tokenFile = (process.env.X_MCP_AUTH_TOKEN_FILE || "").trim();
   if (tokenFile) {
-    return readTokenFromFile(tokenFile);
+    return readTokensFromFile(tokenFile);
   }
-  return null;
+  return [];
 }
 
-export function resolveMcpReadonlyToken(): string | null {
+export function resolveMcpAuthToken(): string | null {
+  return resolveMcpAuthTokens()[0] ?? null;
+}
+
+export function resolveMcpReadonlyTokens(): string[] {
   const fromEnv = (process.env.X_MCP_READONLY_TOKEN || "").trim();
   if (fromEnv) {
-    return fromEnv.length >= MIN_TOKEN_LENGTH ? fromEnv : null;
+    return parseEnvTokens(fromEnv);
   }
   const tokenFile = (process.env.X_MCP_READONLY_TOKEN_FILE || "").trim();
   if (tokenFile) {
-    return readTokenFromFile(tokenFile);
+    return readTokensFromFile(tokenFile);
   }
-  return null;
+  return [];
+}
+
+export function resolveMcpReadonlyToken(): string | null {
+  return resolveMcpReadonlyTokens()[0] ?? null;
 }
 
 function isLoopbackAddress(addr: string | undefined): boolean {
@@ -111,10 +132,17 @@ function recordAuthFailure(ip: string, now: number): void {
   authFailuresByIp.set(ip, list);
 }
 
-function constantTimeTokenMatch(provided: string, expected: string): boolean {
+function constantTimeAnyTokenMatch(provided: string, expectedList: string[]): boolean {
+  if (!provided || expectedList.length === 0) return false;
   const a = crypto.createHash("sha256").update(provided).digest();
-  const b = crypto.createHash("sha256").update(expected).digest();
-  return crypto.timingSafeEqual(a, b);
+  let matched = false;
+  for (const expected of expectedList) {
+    const b = crypto.createHash("sha256").update(expected).digest();
+    if (crypto.timingSafeEqual(a, b)) {
+      matched = true;
+    }
+  }
+  return matched;
 }
 
 function isAllowedOrigin(req: Request): boolean {
@@ -167,9 +195,9 @@ router.use((req: Request, res: Response, next: NextFunction) => {
     return;
   }
 
-  const expectedToken = resolveMcpAuthToken();
-  const readonlyToken = resolveMcpReadonlyToken();
-  if (!expectedToken) {
+  const expectedTokens = resolveMcpAuthTokens();
+  const readonlyTokens = resolveMcpReadonlyTokens();
+  if (expectedTokens.length === 0) {
     sendJsonRpcError(
       res,
       503,
@@ -192,9 +220,9 @@ router.use((req: Request, res: Response, next: NextFunction) => {
   const provided = match ? match[1] : "";
 
   let accessLevel: McpAccessLevel | null = null;
-  if (provided && constantTimeTokenMatch(provided, expectedToken)) {
+  if (constantTimeAnyTokenMatch(provided, expectedTokens)) {
     accessLevel = "full";
-  } else if (provided && readonlyToken && constantTimeTokenMatch(provided, readonlyToken)) {
+  } else if (constantTimeAnyTokenMatch(provided, readonlyTokens)) {
     accessLevel = "readonly";
   }
 

@@ -470,6 +470,102 @@ async function runTests() {
       }
     });
 
+    await check("9. Multi-token file hot-reloads per-client full tokens and supports independent revocation", async () => {
+      const secondaryToken = crypto.randomBytes(32).toString("hex");
+      fs.writeFileSync(
+        tokenFile,
+        `# primary-pc\n${token}\n\n# secondary-hosted-agent\n${secondaryToken}\n`,
+        { mode: 0o600 }
+      );
+
+      const secTransport = new StreamableHTTPClientTransport(new URL(baseUrl), {
+        requestInit: {
+          headers: { Authorization: `Bearer ${secondaryToken}` },
+        },
+      });
+      const secClient = new Client({ name: "secondary-full-client", version: "1.0.0" });
+      await secClient.connect(secTransport);
+      try {
+        const listed = await secClient.listTools();
+        const names = listed.tools.map((t) => t.name).sort();
+        assert.equal(names.length, 7);
+        assert.ok(names.includes("xbookmarks_learn"));
+        assert.ok(names.includes("xbookmarks_history"));
+
+        const learnRes = await secClient.callTool({
+          name: "xbookmarks_learn",
+          arguments: {
+            action: "commit",
+            request_id: "req_http_multi_token_001",
+            delta: "create",
+            reason: "多客户端独立令牌写入测试",
+            entry: {
+              question: "如何支持独立可吊销的远程写入客户端？",
+              conclusion: "Dedicated client token can write personal decisions and be revoked independently.",
+              topics: ["agent-memory"],
+              acceptance: "confirmed",
+              evidence: "supported",
+              practice: "untested",
+              sources: [{ kind: "bookmark", tweet_id: "9000000000000000002", claim: "Shared remote MCP" }],
+            },
+            turns: [{ kind: "confirmation", summary: "Confirmed hosted agent write access" }],
+            response_format: "json",
+          },
+        });
+        assert.ok(!learnRes.isError, learnRes.content[0].text);
+        const learnPayload = JSON.parse(learnRes.content[0].text);
+        assert.ok(learnPayload.learning_event_id);
+
+        const undoRes = await secClient.callTool({
+          name: "xbookmarks_learn",
+          arguments: {
+            action: "undo",
+            request_id: "req_http_multi_token_undo_001",
+            target_event_id: learnPayload.learning_event_id,
+            reason: "测试清理",
+            response_format: "json",
+          },
+        });
+        assert.ok(!undoRes.isError, undoRes.content[0].text);
+      } finally {
+        await secClient.close();
+      }
+
+      // Independently revoke ONLY the secondary client token; primary must keep working
+      fs.writeFileSync(tokenFile, `# primary-pc\n${token}\n`, { mode: 0o600 });
+
+      const revokedRes = await fetch(baseUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${secondaryToken}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 901, method: "tools/list" }),
+      });
+      assert.equal(revokedRes.status, 401, "Revoked secondary token must immediately fail with 401");
+
+      const primaryStillOk = await fetch(baseUrl, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 902,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "primary-still-ok", version: "1.0.0" },
+          },
+        }),
+      });
+      assert.equal(primaryStillOk.status, 200, "Primary token must stay valid after revoking secondary token");
+    });
+
     console.log(`\nALL ${passed}/${passed} HTTP MCP TESTS PASSED!`);
   } finally {
     await stopServer(proc);

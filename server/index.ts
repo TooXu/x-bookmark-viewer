@@ -14,7 +14,7 @@ import articleRouter from "./routes/article";
 import webpageRouter from "./routes/webpage";
 import mediaRouter from "./routes/media";
 import syncStatusRouter from "./routes/sync-status";
-import mcpRouter, { isRemoteMcpEnabled, resolveMcpAuthToken, resolveMcpReadonlyToken } from "./routes/mcp";
+import mcpRouter, { isRemoteMcpEnabled, resolveMcpAuthTokens, resolveMcpReadonlyTokens } from "./routes/mcp";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -67,10 +67,10 @@ app.use("/api/sync-status", syncStatusRouter);
 
 if (isRemoteMcpEnabled()) {
   app.use("/mcp", mcpRouter);
-  const authReady = resolveMcpAuthToken() !== null;
-  const readonlyReady = resolveMcpReadonlyToken() !== null;
+  const authCount = resolveMcpAuthTokens().length;
+  const readonlyCount = resolveMcpReadonlyTokens().length;
   console.log(
-    `Remote MCP Streamable HTTP mounted at /mcp (learning=${isLearningEnabled() ? "on" : "off"}, auth=${authReady ? "configured" : "MISSING-FAIL-CLOSED"}, readonlyToken=${readonlyReady ? "configured" : "off"})`
+    `Remote MCP Streamable HTTP mounted at /mcp (learning=${isLearningEnabled() ? "on" : "off"}, auth=${authCount > 0 ? `configured(${authCount})` : "MISSING-FAIL-CLOSED"}, readonlyToken=${readonlyCount > 0 ? `configured(${readonlyCount})` : "off"})`
   );
 }
 
