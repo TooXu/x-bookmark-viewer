@@ -96,9 +96,12 @@ if [[ "$SKIP_RESTART" -eq 0 ]]; then
   echo "[deploy:vps] 4/4 Restarting ${VPS_SERVICE} and checking health..."
   ssh -o ConnectTimeout=10 "$VPS_HOST" "
     sudo -n systemctl restart $(printf '%q' "$VPS_SERVICE") &&
-    sleep 2 &&
+    for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+      if curl -fsS --max-time 2 http://127.0.0.1:${VPS_PORT}/api/stats >/dev/null 2>&1; then break; fi
+      sleep 1
+    done &&
     systemctl is-active $(printf '%q' "$VPS_SERVICE") &&
-    curl -fsS --max-time 5 http://127.0.0.1:${VPS_PORT}/api/stats && echo &&
+    curl -fsS --max-time 5 http://127.0.0.1:${VPS_PORT}/api/stats | head -c 200 && echo &&
     curl -fsS --max-time 5 http://127.0.0.1:${VPS_PORT}/api/ai-summary/status && echo
   "
 else
